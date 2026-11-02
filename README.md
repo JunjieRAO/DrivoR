@@ -88,6 +88,11 @@ python $NAVSIM_DEVKIT_ROOT/navsim/planning/script/run_training_full.py  \
     seed=2
 ```
 
+To use the same NAVSIM-v1 settings with `run_training.py` and train LoRA adapters without freezing the entire image backbone:
+```bash
+bash scripts/nav1_train_lora.sh
+```
+The pretrained DINO weights remain frozen; LoRA adapters and other trainable modules are optimized. The launcher defaults `TRAIN_METRIC_CACHE_PATH` to `$REPO_ROOT/dataset/train_metric_cache_navtrain`; override this environment variable to use another training metric cache. When the variable is unset, the agent retains its default `$NAVSIM_EXP_ROOT/train_metric_cache` path.
 
 For NAVSIM-v2 model:
 ```bash

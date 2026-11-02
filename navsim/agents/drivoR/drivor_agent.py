@@ -102,7 +102,10 @@ class DrivoRAgent(AbstractAgent):
 
             from .score_module.compute_navsim_score import get_scores
 
-            metric_cache = MetricCacheLoader(Path(os.getenv("NAVSIM_EXP_ROOT") + "/train_metric_cache"))
+            train_metric_cache_path = os.getenv("TRAIN_METRIC_CACHE_PATH") or (
+                os.getenv("NAVSIM_EXP_ROOT") + "/train_metric_cache"
+            )
+            metric_cache = MetricCacheLoader(Path(train_metric_cache_path))
             try:
                 # add synthetic metric_cache
                 metric_cache_synthetic_0 = MetricCacheLoader(Path(os.getenv("NAVSIM_EXP_ROOT") + "/train_metric_synthetic_reaction_pdm_v1.0-0"))

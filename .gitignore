@@ -13,3 +13,4 @@ __pycache__/
 /carla/
 *egg*
 .DS_Store
+/lightning_logs/
