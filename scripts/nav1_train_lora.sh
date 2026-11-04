@@ -39,7 +39,7 @@ echo "[INFO] Training outputs: $NAVSIM_EXP_ROOT"
 echo "[INFO] Training LoRA adapters and other trainable modules; pretrained DINO weights stay frozen."
 
 nohup python3 -u "$NAVSIM_DEVKIT_ROOT/navsim/planning/script/run_training.py" \
-  agent=drivoR \
+  agent="${AGENT:-drivoR}" \
   experiment_name="$EXPERIMENT_NAME" \
   train_test_split=navtrain \
   cache_path=null \
@@ -68,7 +68,7 @@ nohup python3 -u "$NAVSIM_DEVKIT_ROOT/navsim/planning/script/run_training.py" \
   agent.config.agent_pred=false \
   agent.config.ref_num=4 \
   agent.loss.prev_weight=0.0 \
-  agent.config.long_trajectory_additional_poses=2 \
+  agent.config.long_trajectory_additional_poses="${LONG_TRAJECTORY_ADDITIONAL_POSES:-2}" \
   seed="${SEED:-2}" \
   "$@" > "$LOG_FILE" 2>&1 < /dev/null &
 

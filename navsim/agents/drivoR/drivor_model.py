@@ -71,16 +71,7 @@ class DrivoRModel(nn.Module):
         else:
             self.hist_encoding = nn.Linear(11, config.tf_d_model)
 
-        # trajectory embdedding
-        if self._config.one_token_per_traj:
-            self.init_feature = nn.Embedding(config.proposal_num, config.tf_d_model)
-            traj_head_output_size = self.poses_num*self.state_size
-        else:
-            self.init_feature = nn.Embedding(self.poses_num * config.proposal_num, config.tf_d_model)
-            traj_head_output_size =self.state_size
-
-        # trajectory decoder
-        self.trajectory_decoder = TransformerDecoder(proj_drop=0.1, drop_path=0.2, config=config)
+        self._build_generator(config)
 
         # scorer decoder
         self.scorer_attention = TransformerDecoderScorer(num_layers=config.scorer_ref_num, d_model=config.tf_d_model, proj_drop=0.1, drop_path=0.2, config=config)
@@ -92,16 +83,39 @@ class DrivoRModel(nn.Module):
             )
 
 
-        # get the trajectory decoders
-        self.poses_num=config.num_poses
-        self.state_size=3
-        ref_num=config.ref_num
-        self.traj_head = nn.ModuleList([MLP(config.tf_d_model, config.tf_d_ffn,  traj_head_output_size) for _ in range(ref_num+1)])
+        self._build_trajectory_heads(config)
 
         # scorer
         self.scorer = Scorer(config)
 
         self.b2d=config.b2d
+
+    def _build_generator(self, config):
+        token_count = config.proposal_num if config.one_token_per_traj else self.poses_num * config.proposal_num
+        self.init_feature = nn.Embedding(token_count, config.tf_d_model)
+        self.trajectory_decoder = TransformerDecoder(proj_drop=0.1, drop_path=0.2, config=config)
+
+    def _build_trajectory_heads(self, config):
+        output_size = self.poses_num * self.state_size if config.one_token_per_traj else self.state_size
+        self.traj_head = nn.ModuleList([
+            MLP(config.tf_d_model, config.tf_d_ffn, output_size)
+            for _ in range(config.ref_num + 1)
+        ])
+
+    def generate_proposals(self, features, ego_token, scene_features):
+        traj_tokens = ego_token + self.init_feature.weight[None]
+        proposals = self.traj_head[0](traj_tokens).reshape(
+            traj_tokens.shape[0], -1, self.poses_num, self.state_size
+        )
+        proposal_list = [proposals]
+        token_list = self.trajectory_decoder(traj_tokens, scene_features)
+        for index in range(self._config.ref_num):
+            tokens = token_list[index]
+            proposals = self.traj_head[index + 1](tokens).reshape(
+                tokens.shape[0], -1, self.poses_num, self.state_size
+            )
+            proposal_list.append(proposals)
+        return {"proposals": proposal_list[-1], "proposal_list": proposal_list}
 
 
     def forward(self, features: Dict[str, torch.Tensor]) -> Dict[str, torch.Tensor]:
@@ -114,8 +128,6 @@ class DrivoRModel(nn.Module):
         
         ego_token = self.hist_encoding(ego_status)[:, None]
         log.debug(f"Ego features - {ego_token.shape}")
-        traj_tokens = ego_token + self.init_feature.weight[None]
-        log.debug(f"Traj tokens initial - {traj_tokens.shape}")
 
 
         batch_size = ego_status.shape[0]
@@ -150,26 +162,8 @@ class DrivoRModel(nn.Module):
         scene_features = torch.cat(scene_features, dim=1)
         log.debug(f"Scene features - {scene_features.shape}")
 
-        # initial trajectories
-        proposals = self.traj_head[0](traj_tokens).reshape(traj_tokens.shape[0], -1, self.poses_num, self.state_size)
-        proposal_list = [proposals]
-        log.debug(f"Proposals initial - {proposals.shape}")
-
-        # decode the trajectories at each step of the decoder
-        token_list = self.trajectory_decoder(traj_tokens, scene_features)
-        log.debug(f"Trajectory decoder - {len(token_list)}")
-        for i in range(self._config.ref_num):
-            tokens = token_list[i]
-            proposals = self.traj_head[i+1](tokens).reshape(tokens.shape[0], -1, self.poses_num, self.state_size)
-            proposal_list.append(proposals)
-        
-        traj_tokens = token_list[-1]
-        proposals=proposal_list[-1]
-        
-
-        output={}
-        output["proposals"] = proposals
-        output["proposal_list"] = proposal_list
+        output = self.generate_proposals(features, ego_token, scene_features)
+        proposals = output["proposals"]
 
         # scoring
         B,N,_,_=proposals.shape

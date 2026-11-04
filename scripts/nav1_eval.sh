@@ -45,7 +45,7 @@ LOG_FILE="$LOG_DIR/${EXPERIMENT_NAME:-nav1_eval}_$(date +%Y%m%d_%H%M%S)_$$.log"
 nohup python3 -u "$NAVSIM_DEVKIT_ROOT/navsim/planning/script/run_pdm_score_multi_gpu.py" \
   worker.threads_per_node="$SCORING_WORKERS" \
   train_test_split=navtest \
-  agent=drivoR \
+  agent="${AGENT:-drivoR}" \
   'agent.checkpoint_path=${oc.env:CHECKPOINT_PATH}' \
   'experiment_name=${oc.env:EXPERIMENT_NAME}' \
   +evaluate_all_proposals=true \
@@ -70,7 +70,8 @@ nohup python3 -u "$NAVSIM_DEVKIT_ROOT/navsim/planning/script/run_pdm_score_multi
   agent.config.ttc=5 \
   agent.config.ep=5 \
   agent.config.comfort=2 \
-  "${EVAL_OUTPUT_ARGS[@]}" > "$LOG_FILE" 2>&1 < /dev/null &
+  "${EVAL_OUTPUT_ARGS[@]}" \
+  "$@" > "$LOG_FILE" 2>&1 < /dev/null &
 
 EVAL_PID=$!
 echo "[INFO] Background process PID: $EVAL_PID"

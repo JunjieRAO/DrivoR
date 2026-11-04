@@ -94,6 +94,8 @@ bash scripts/nav1_train_lora.sh
 ```
 The pretrained DINO weights remain frozen; LoRA adapters and other trainable modules are optimized. The launcher defaults `TRAIN_METRIC_CACHE_PATH` to `$REPO_ROOT/dataset/train_metric_cache_navtrain`; override this environment variable to use another training metric cache. When the variable is unset, the agent retains its default `$NAVSIM_EXP_ROOT/train_metric_cache` path.
 
+For the separate four-camera Flow Matching generator with navigation conditioning and the original scorer, see [DrivoR Flow Matching](docs/drivor_fm.md). Launch it with `bash scripts/nav1_train_fm.sh`; the original `drivoR` agent remains available as the baseline.
+
 For NAVSIM-v2 model:
 ```bash
 export HYDRA_FULL_ERROR=1 \

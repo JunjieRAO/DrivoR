@@ -61,6 +61,8 @@ class LitProgressBar(ProgressBar):
         print(f"###########\n")
 
 class DrivoRAgent(AbstractAgent):
+    model_class = DrivoRModel
+
     def __init__(
             self,
             config,
@@ -85,7 +87,7 @@ class DrivoRAgent(AbstractAgent):
         cache_data=False
 
         if not cache_data:
-            self._drivor_model = DrivoRModel(config)
+            self._drivor_model = self.model_class(config)
 
         if not cache_data and self._checkpoint_path == "": # only for training
             self.bce_logit_loss = nn.BCEWithLogitsLoss()

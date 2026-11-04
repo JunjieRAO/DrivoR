@@ -116,8 +116,7 @@ def _agent_loss(
     return ce_loss, l1_loss
 
 def three_to_two_classes(x):
-    x[x == 0.5] = 0.0
-    return x
+    return x.masked_fill(x == 0.5, 0.0)
 
 class DrivoRLoss(torch.nn.Module):
 
