@@ -15,9 +15,10 @@ Diffusers remains a standard Python package dependency:
 python3 -m pip install 'diffusers>=0.36.0'
 ```
 
-The DiT file is an unmodified copy of `flow_drive/model/module/dit.py` from
-FlowDrive commit `06f941e3681a6a508b3e0e09ec35e2256ac26771`, retaining its original
-parameter names and initialization. Its Apache 2.0 license, including the
+The DiT file is adapted from `flow_drive/model/module/dit.py` at
+FlowDrive commit `06f941e3681a6a508b3e0e09ec35e2256ac26771`. It adds navigation
+to the projected input tokens, retaining the original parameter names,
+initialization and attention-block structure. Its Apache 2.0 license, including the
 OpenDriveLab and Yinzhe Shen copyright notices, is included in
 [../navsim/agents/drivoR/layers/flow_drive_LICENSE](../navsim/agents/drivoR/layers/flow_drive_LICENSE).
 Development used Diffusers 0.39.0. `FlowMatchEulerDiscreteScheduler` is defined in
@@ -30,15 +31,17 @@ Python package; no scheduler source is copied into this repository.
 | --- | --- |
 | Cameras | cam_f0, cam_b0, cam_l0, cam_r0; current frame [3] |
 | Visual scene tokens | 16 per camera, 64 total, dimension 256 |
-| FM conditions | 64 visual tokens + one four-component driving-command token |
-| FM initial state | Local x, y, cos(yaw), sin(yaw), without velocity/acceleration |
+| FM cross-attention conditions | 64 visual scene tokens only |
+| FM motion prefix | z-score of current velocity times the trajectory interval, followed by [1, 0] |
+| Navigation | Four-component command MLP, broadcast-added to all projected DiT input tokens |
+| Physical initial state | Current local pose, normally [0, 0, 1, 0], used only for encoding/decoding |
 | FM DiT | 256 hidden, 8 heads, 3 blocks, MLP ratio 4, dropout 0.1 |
 | Training time grid / inference steps | 2000 / 8 |
 | Candidate count | 64 independent Gaussian noise samples |
-| Future trajectory | 8 poses over 4 seconds; 9 tokens including current pose |
+| Future trajectory | 8 poses over 4 seconds; 9 tokens including the motion prefix |
 | Data prediction | Per-step dx, dy and absolute local cos(yaw), sin(yaw) |
 | Future XY normalization | Fixed per-axis z-score shared across all eight displacements |
-| Loss | data MSE + 1.0 * integrated XY L1 + original weighted score loss |
+| Loss | data MSE + 0.5 * integrated XY L1 + original weighted score loss |
 | Scorer | Unchanged: dimension 256, 1 head, 4 layers, full 11D ego status |
 | LoRA | Original DINO LoRA, rank 32; original DINO weights stay frozen |
 
@@ -51,9 +54,22 @@ The FM defaults use 680,872 half-second displacements from the 85,109 scenes
 in the Nav1 training split. In the fixed local ego frame, the XY means are
 `[2.1488245, 0.1119863]` m and the population standard deviations are
 `[1.4607422, 0.5935637]` m. All eight future tokens use the same statistics.
-The current-pose prefix directly stores local x, y, cos(yaw), and sin(yaw).
-Future heading is encoded as cosine and sine. Near-zero predicted orientation vectors fall back to the
-current heading when decoding.
+The DiT prefix is [(dt * vx - mean_x) / std_x, (dt * vy - mean_y) / std_y, 1, 0],
+using current ego-frame velocity and dt = trajectory_sampling.interval_length
+(0.5 seconds by default). It is a motion hint, not a position or a future GT
+displacement. It stays noiseless and is excluded from the prediction targets and
+Euler state. The separate physical initial pose remains the origin for GT
+differencing and predicted-position integration.
+
+The existing navigation MLP maps the four-component driving command to [B, D].
+DiT uses preproj(sequence) + pos_emb + navigation[:, None, :] for all nine tokens.
+Navigation is absent from the visual memory and its pooled contribution to each
+DiT block's AdaLN; the final layer still uses only the time embedding. The
+cross-attention block is unchanged in this experiment, including its existing
+lack of an input residual.
+
+Future heading is encoded as cosine and sine. Near-zero predicted orientation
+vectors fall back to the physical initial heading when decoding.
 
 ## Training and Gradients
 
@@ -64,7 +80,9 @@ pass reuses the visual features for a separate single-step GT-noising branch:
 ```text
 z_clean_xy = (delta_xy - delta_mean) / delta_std
 z_sigma = (1 - sigma) * z_clean + sigma * noise
-z_pred = DiT([fixed_initial_pose, z_sigma], timestep, conditions)[:, 1:]
+motion_prefix = concat((dt * ego_velocity - delta_mean) / delta_std, [1, 0])
+navigation = navigation_encoder(driving_command)
+z_pred = DiT([motion_prefix, z_sigma], timestep, visual_conditions, navigation)[:, 1:]
 fm_loss = MSE(z_pred, z_clean)
 trajectory_loss = L1(initial_xy + cumsum(z_pred_xy * delta_std + delta_mean), GT_xy)
 loss = fm_loss + fm.traj_loss_weight * trajectory_loss + final_score_weight * score_loss
@@ -79,7 +97,8 @@ Candidate sampling uses no gradients and temporarily disables DiT dropout. GT
 supervision still updates the FM network, navigation encoder, image LoRA and
 scene tokens. Score loss updates the scorer and shared visual encoder, but not
 FM parameters through candidate coordinates. Scorer retains its original ego
-state input; FM gets navigation but no direct speed or acceleration condition.
+state input; FM gets velocity through its motion prefix and navigation through
+input addition. Acceleration is not directly supplied to this generator.
 
 Position loss at trajectory point k propagates to displacement points 1..k via
 cumsum. No extra detach or causal attention mask is added. This derivative rule
@@ -119,7 +138,11 @@ the original named-experiment output layout applies. Training and evaluation use
 the same candidate/step defaults, and both wrappers accept Hydra overrides.
 The configured architecture must match the checkpoint. FM checkpoints store
 the displacement mean and standard deviation as model buffers and load both
-with the model weights.
+with the model weights. The motion-prefix/navigation-input change adds no model
+parameters or buffers, so earlier FM weights still load strictly. Their
+conditioning semantics have changed: use them as a training/fine-tuning
+initialization, rather than interpreting old-checkpoint inference as a trained
+result for the new design.
 
 ## Validation
 
@@ -131,5 +154,6 @@ python3 -m torch.distributed.run --standalone --nproc_per_node=2 \
 
 The tests use the real FlowDrive DiT and Diffusers scheduler, a tiny image encoder
 and deterministic mock metric scores. They cover conditions, time mapping, fixed
-prefix, integration gradients, score-loss equivalence, gradient isolation and
+motion prefix, navigation broadcast, physical-origin separation, cross-scene
+candidate chunking, integration gradients, score-loss equivalence, gradient isolation and
 Lightning training. They are not an end-to-end NAVSIM performance evaluation.

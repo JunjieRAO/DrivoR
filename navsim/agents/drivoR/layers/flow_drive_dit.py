@@ -196,18 +196,19 @@ class DiT(nn.Module):
         nn.init.normal_(self.t_embedder.mlp[2].weight, std=0.02)
         nn.init.normal_(self.pos_emb, mean=0.0, std=0.02)
 
-    def forward(self, sample, timestep, global_cond):
+    def forward(self, sample, timestep, global_cond, navigation):
         """
         Forward pass of DiT.
         x: (B, P, action_dim)   -> Actions
         t: (B,)
-        cond: {"encoding": (B, N, D), "mask": (B, N, N)} -> conditional information
+        global_cond: {"encoding": (B, N, D), "mask": (B, N)} -> visual memory
+        navigation: (B, D) -> driving-command embedding added to every input token
         """
         B, P, _ = sample.shape
 
         x = self.preproj(sample)  # (B, P, D)
-        # add positional embedding
-        x = x + self.pos_emb[:, :P, :]  # (B, P, D)
+        # Navigation is input conditioning, not a cross-attention memory token.
+        x = x + self.pos_emb[:, :P, :] + navigation[:, None, :]  # (B, P, D)
 
         timesteps = timestep
         if not torch.is_tensor(timesteps):

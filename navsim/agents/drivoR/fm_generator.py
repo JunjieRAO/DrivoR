@@ -1,3 +1,5 @@
+import math
+
 import torch
 from torch import nn
 from torch.nn import functional as F
@@ -17,6 +19,9 @@ class FlowMatchingGenerator(nn.Module):
             raise ValueError("FM proposal_num must be positive and chunk size nonnegative")
         if fm.traj_loss_weight < 0:
             raise ValueError("FM traj_loss_weight must be nonnegative")
+        self.time_interval = float(config.trajectory_sampling.interval_length)
+        if not math.isfinite(self.time_interval) or self.time_interval <= 0:
+            raise ValueError("FM trajectory interval must be finite and positive")
         self.num_poses = config.num_poses
         self.num_candidates = config.proposal_num
         self.train_timesteps = fm.train_timesteps
@@ -48,18 +53,26 @@ class FlowMatchingGenerator(nn.Module):
             mlp_ratio=fm.mlp_ratio,
         )
 
-    def conditions(self, scene_features, ego_status):
-        scene_tokens = self.scene_projection(scene_features)
-        navigation = self.navigation_encoder(ego_status[:, -4:].to(scene_tokens.dtype))
-        encoding = torch.cat([scene_tokens, navigation[:, None]], dim=1)
+    def conditions(self, scene_features):
+        """Visual memory only; navigation is added to the DiT input separately."""
+        encoding = self.scene_projection(scene_features)
         return {
             "encoding": encoding,
             "mask": torch.zeros(encoding.shape[:2], device=encoding.device, dtype=torch.bool),
         }
 
     def initial_state(self, ego_status):
+        """Physical local pose used only for trajectory encoding and decoding."""
         pose = ego_status[:, :3].float()
         return torch.cat([pose[:, :2], pose[:, 2:3].cos(), pose[:, 2:3].sin()], dim=-1)
+
+    def motion_prefix(self, ego_status):
+        """Noiseless velocity hint; never used as a position integration origin."""
+        delta = self.time_interval * ego_status[:, 3:5].float()
+        normalized_delta = (delta - self.delta_mean) / self.delta_std
+        orientation = torch.zeros_like(normalized_delta)
+        orientation[:, 0] = 1.0
+        return torch.cat([normalized_delta, orientation], dim=-1)
 
     def encode_trajectory(self, trajectory, initial_state):
         positions = torch.cat([initial_state[:, None, :2], trajectory[..., :2].float()], dim=1)
@@ -83,20 +96,24 @@ class FlowMatchingGenerator(nn.Module):
     def model_timesteps(self, sigma):
         return ((1.0 - sigma.float()) * self.train_timesteps).clamp(0, self.train_timesteps - 1)
 
-    def predict_data(self, noisy_data, sigma, initial_state, condition):
-        sequence = torch.cat([initial_state[:, None], noisy_data], dim=1)
-        prediction = self.dit(sequence, self.model_timesteps(sigma), global_cond=condition)
+    def predict_data(self, noisy_data, sigma, motion_prefix, condition, navigation):
+        sequence = torch.cat([motion_prefix[:, None], noisy_data], dim=1)
+        prediction = self.dit(
+            sequence, self.model_timesteps(sigma), global_cond=condition, navigation=navigation
+        )
         return prediction[:, 1:]
 
     def compute_losses(self, scene_features, ego_status, trajectory):
-        condition = self.conditions(scene_features, ego_status)
+        condition = self.conditions(scene_features)
         initial_state = self.initial_state(ego_status)
+        motion_prefix = self.motion_prefix(ego_status)
+        navigation = self.navigation_encoder(ego_status[:, -4:].to(condition["encoding"].dtype))
         clean_data = self.encode_trajectory(trajectory, initial_state)
         indices = torch.randint(self.train_timesteps, (trajectory.shape[0],), device=trajectory.device)
         sigma = (self.train_timesteps - indices.float()) / self.train_timesteps
         noise = torch.randn_like(clean_data)
         noisy_data = (1.0 - sigma[:, None, None]) * clean_data + sigma[:, None, None] * noise
-        prediction = self.predict_data(noisy_data, sigma, initial_state, condition)
+        prediction = self.predict_data(noisy_data, sigma, motion_prefix, condition, navigation)
         fm_loss = F.mse_loss(prediction.float(), clean_data)
         trajectory_loss = F.l1_loss(
             self.integrate_positions(prediction, initial_state), trajectory[..., :2].float()
@@ -116,8 +133,10 @@ class FlowMatchingGenerator(nn.Module):
 
     def _sample(self, scene_features, ego_status, noise):
         batch_size = scene_features.shape[0]
-        condition = self.conditions(scene_features, ego_status)
+        condition = self.conditions(scene_features)
         initial_state = self.initial_state(ego_status)
+        motion_prefix = self.motion_prefix(ego_status)
+        navigation = self.navigation_encoder(ego_status[:, -4:].to(condition["encoding"].dtype))
         shape = (batch_size, self.num_candidates, self.num_poses, 4)
         if noise is None:
             noise = torch.randn(shape, device=scene_features.device, dtype=torch.float32)
@@ -135,12 +154,16 @@ class FlowMatchingGenerator(nn.Module):
                 scene_indices = torch.arange(start, stop, device=scene_features.device) // self.num_candidates
                 chunk_condition = {key: value[scene_indices] for key, value in condition.items()}
                 chunk_initial = initial_state[scene_indices]
+                chunk_prefix = motion_prefix[scene_indices]
+                chunk_navigation = navigation[scene_indices]
                 sample = noisy_data[start:stop].clone()
                 scheduler = FlowMatchEulerDiscreteScheduler(num_train_timesteps=self.train_timesteps)
                 scheduler.set_timesteps(self.inference_steps, device=sample.device)
                 for step_index, timestep in enumerate(scheduler.timesteps):
                     sigma = scheduler.sigmas[step_index].to(sample.device)
-                    prediction = self.predict_data(sample, sigma.expand(stop - start), chunk_initial, chunk_condition)
+                    prediction = self.predict_data(
+                        sample, sigma.expand(stop - start), chunk_prefix, chunk_condition, chunk_navigation
+                    )
                     velocity = (sample - prediction.float()) / sigma
                     sample = scheduler.step(velocity, timestep, sample).prev_sample
                 trajectories.append(self.decode_trajectory(sample, chunk_initial))
