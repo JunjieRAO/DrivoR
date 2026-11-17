@@ -117,33 +117,17 @@ class DrivoRModel(nn.Module):
             proposal_list.append(proposals)
         return {"proposals": proposal_list[-1], "proposal_list": proposal_list}
 
-
-    def forward(self, features: Dict[str, torch.Tensor]) -> Dict[str, torch.Tensor]:
-        
-        # ego status and initial traj tokens
-        if self._config.full_history_status:
-            ego_status: torch.Tensor = features["ego_status"].flatten(-2)
-        else:
-            ego_status: torch.Tensor = features["ego_status"][:, -1]
-        
-        ego_token = self.hist_encoding(ego_status)[:, None]
-        log.debug(f"Ego features - {ego_token.shape}")
-
-
-        batch_size = ego_status.shape[0]
-
-
-
+    def encode_visual_scene(self, features: Dict[str, torch.Tensor]) -> torch.Tensor:
+        batch_size = features["ego_status"].shape[0]
         scene_features = []
-        # image features
         if self.num_cams > 0:
-            
-            if "image" in features :
+
+            if "image" in features:
                 img = features["image"]
             elif "camera_feature" in features:
                 img = features["camera_feature"]
             else:
-                raise ValueError
+                raise ValueError("Missing camera features")
 
             scene_tokens = self.scene_embeds.repeat(batch_size, 1, 1, 1)
             image_scene_tokens = self.image_backbone(img, scene_tokens)
@@ -151,7 +135,6 @@ class DrivoRModel(nn.Module):
             log.debug(f"Backbone image - {image_scene_tokens.shape}")
             scene_features.append(image_scene_tokens)
 
-        # lidar features
         if self.num_lidar > 0:
             img = features["lidar_feature"]
             scene_tokens = self.lidar_scene_embeds.repeat(batch_size, 1, 1, 1)
@@ -161,13 +144,22 @@ class DrivoRModel(nn.Module):
 
         scene_features = torch.cat(scene_features, dim=1)
         log.debug(f"Scene features - {scene_features.shape}")
+        return scene_features
 
+    def encode_ego(self, ego_history: torch.Tensor) -> torch.Tensor:
+        status = ego_history.flatten(-2) if self._config.full_history_status else ego_history[:, -1]
+        return self.hist_encoding(status)[:, None]
+
+    def forward(self, features: Dict[str, torch.Tensor]) -> Dict[str, torch.Tensor]:
+        ego_token = self.encode_ego(features["ego_status"])
+        scene_features = self.encode_visual_scene(features)
         output = self.generate_proposals(features, ego_token, scene_features)
-        proposals = output["proposals"]
+        output.update(self.score_proposals(output["proposals"], ego_token, scene_features))
+        return output
 
-        # scoring
-        B,N,_,_=proposals.shape
-
+    def score_proposals(self, proposals, ego_token, scene_features):
+        output = {}
+        B, N = proposals.shape[:2]
         embedded_traj = self.pos_embed(proposals.reshape(B, N, -1).detach())  # (B, N, d_model)
         tr_out = self.scorer_attention(embedded_traj, scene_features)  # (B, N, d_model)
         tr_out = tr_out+ego_token
@@ -191,7 +183,7 @@ class DrivoRModel(nn.Module):
         )
 
         token = torch.argmax(pdm_score, dim=1)
-        trajectory = proposals[torch.arange(batch_size), token]
+        trajectory = proposals[torch.arange(B, device=proposals.device), token]
 
         output["trajectory"] = trajectory
         output["pdm_score"] = pdm_score

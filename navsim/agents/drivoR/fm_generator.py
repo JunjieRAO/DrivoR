@@ -103,17 +103,26 @@ class FlowMatchingGenerator(nn.Module):
         )
         return prediction[:, 1:]
 
-    def compute_losses(self, scene_features, ego_status, trajectory):
+    def conditioning_inputs(self, scene_features, ego_status):
         condition = self.conditions(scene_features)
-        initial_state = self.initial_state(ego_status)
         motion_prefix = self.motion_prefix(ego_status)
         navigation = self.navigation_encoder(ego_status[:, -4:].to(condition["encoding"].dtype))
-        clean_data = self.encode_trajectory(trajectory, initial_state)
-        indices = torch.randint(self.train_timesteps, (trajectory.shape[0],), device=trajectory.device)
+        return motion_prefix, condition, navigation
+
+    def training_input(self, clean_data):
+        """Draw a native FM training time and independent unit Gaussian per trajectory."""
+        indices = torch.randint(self.train_timesteps, (clean_data.shape[0],), device=clean_data.device)
         sigma = (self.train_timesteps - indices.float()) / self.train_timesteps
         noise = torch.randn_like(clean_data)
         noisy_data = (1.0 - sigma[:, None, None]) * clean_data + sigma[:, None, None] * noise
-        prediction = self.predict_data(noisy_data, sigma, motion_prefix, condition, navigation)
+        return noisy_data, sigma
+
+    def compute_losses(self, scene_features, ego_status, trajectory):
+        inputs = self.conditioning_inputs(scene_features, ego_status)
+        initial_state = self.initial_state(ego_status)
+        clean_data = self.encode_trajectory(trajectory, initial_state)
+        noisy_data, sigma = self.training_input(clean_data)
+        prediction = self.predict_data(noisy_data, sigma, *inputs)
         fm_loss = F.mse_loss(prediction.float(), clean_data)
         trajectory_loss = F.l1_loss(
             self.integrate_positions(prediction, initial_state), trajectory[..., :2].float()
@@ -122,6 +131,19 @@ class FlowMatchingGenerator(nn.Module):
 
     @torch.no_grad()
     def sample(self, scene_features, ego_status, noise=None):
+        encoded = self.sample_encoded(scene_features, ego_status, noise)
+        return self.decode_candidates(encoded, ego_status)
+
+    def decode_candidates(self, encoded, ego_status):
+        """Convert normalized [B,K,T,4] candidates into physical [B,K,T,3] poses."""
+        batch_size, count = encoded.shape[:2]
+        origins = self.initial_state(ego_status).repeat_interleave(count, dim=0)
+        poses = self.decode_trajectory(encoded.flatten(0, 1), origins)
+        return poses.reshape(batch_size, count, self.num_poses, 3)
+
+    @torch.no_grad()
+    def sample_encoded(self, scene_features, ego_status, noise=None):
+        """Native Euler endpoints in [normalized dx, normalized dy, cos(yaw), sin(yaw)]."""
         device_type = scene_features.device.type
         with torch.autocast(
             device_type,
@@ -129,14 +151,11 @@ class FlowMatchingGenerator(nn.Module):
             dtype=torch.get_autocast_dtype(device_type),
             cache_enabled=False,
         ):
-            return self._sample(scene_features, ego_status, noise)
+            return self._sample_encoded(scene_features, ego_status, noise)
 
-    def _sample(self, scene_features, ego_status, noise):
+    def _sample_encoded(self, scene_features, ego_status, noise):
         batch_size = scene_features.shape[0]
-        condition = self.conditions(scene_features)
-        initial_state = self.initial_state(ego_status)
-        motion_prefix = self.motion_prefix(ego_status)
-        navigation = self.navigation_encoder(ego_status[:, -4:].to(condition["encoding"].dtype))
+        motion_prefix, condition, navigation = self.conditioning_inputs(scene_features, ego_status)
         shape = (batch_size, self.num_candidates, self.num_poses, 4)
         if noise is None:
             noise = torch.randn(shape, device=scene_features.device, dtype=torch.float32)
@@ -147,13 +166,12 @@ class FlowMatchingGenerator(nn.Module):
         chunk_size = self.chunk_size or total
         was_training = self.dit.training
         self.dit.eval()
-        trajectories = []
+        endpoints = []
         try:
             for start in range(0, total, chunk_size):
                 stop = min(start + chunk_size, total)
                 scene_indices = torch.arange(start, stop, device=scene_features.device) // self.num_candidates
                 chunk_condition = {key: value[scene_indices] for key, value in condition.items()}
-                chunk_initial = initial_state[scene_indices]
                 chunk_prefix = motion_prefix[scene_indices]
                 chunk_navigation = navigation[scene_indices]
                 sample = noisy_data[start:stop].clone()
@@ -166,7 +184,7 @@ class FlowMatchingGenerator(nn.Module):
                     )
                     velocity = (sample - prediction.float()) / sigma
                     sample = scheduler.step(velocity, timestep, sample).prev_sample
-                trajectories.append(self.decode_trajectory(sample, chunk_initial))
+                endpoints.append(sample)
         finally:
             self.dit.train(was_training)
-        return torch.cat(trajectories, dim=0).reshape(batch_size, self.num_candidates, self.num_poses, 3)
+        return torch.cat(endpoints, dim=0).reshape(shape)
