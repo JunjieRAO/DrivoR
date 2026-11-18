@@ -5,14 +5,56 @@ import math
 import torch
 
 
-def _normalized_mse(prediction, target):
+@torch.no_grad()
+def make_repair_target(seed_encoded, seed_poses, repaired_poses, delta_std):
+    """Construct a paired local target and mask from physical rear-axle poses.
+
+    Inputs end in [T,4], [T,3], [T,3]. Identical initial states cancel in
+    the increment difference. Retain the old rollout's native heading-vector
+    magnitude so that changing orientation does not also supervise magnitude.
+    """
+    seed = seed_encoded.detach().float()
+    original = torch.as_tensor(seed_poses, device=seed.device, dtype=seed.dtype)
+    repaired = torch.as_tensor(repaired_poses, device=seed.device, dtype=seed.dtype)
+    std = torch.as_tensor(delta_std, device=seed.device, dtype=seed.dtype)
+    if (seed.ndim < 2 or seed.shape[-1] != 4 or original.shape != seed.shape[:-1] + (3,)
+            or repaired.shape != original.shape or std.shape != (2,)):
+        raise ValueError("Expected aligned encoded rollouts, physical [x,y,yaw] poses and two delta scales")
+    if not torch.isfinite(std).all() or (std <= 0).any():
+        raise ValueError("FM1 delta scales must be finite and positive")
+
+    offset = repaired[..., :2] - original[..., :2]
+    xy_change = torch.diff(offset, dim=-2, prepend=torch.zeros_like(offset[..., :1, :])) / std
+    yaw = repaired[..., 2:3]
+    # Length of the chord between unit heading vectors, independent of angle wrapping.
+    heading_change = 2 * torch.sin((yaw - original[..., 2:3]) * 0.5).abs()
+    heading_change = torch.where(heading_change > 1e-6, heading_change, 0.0)
+    old_heading = seed[..., 2:]
+    radius = old_heading.norm(dim=-1, keepdim=True)
+    # A native zero vector decodes to the initial orientation. Give a changed
+    # orientation a unit vector in this degenerate case so it decodes correctly.
+    radius = torch.where(radius > 1e-6, radius, 1.0)
+    new_heading = radius * torch.cat((yaw.cos(), yaw.sin()), dim=-1)
+    target = torch.cat((seed[..., :2] + xy_change,
+                        torch.where(heading_change > 0, new_heading, old_heading)), dim=-1)
+    mask = torch.cat((xy_change.abs(), heading_change / 2, heading_change / 2), dim=-1)
+    total = mask.sum(dim=(-2, -1), keepdim=True)
+    if not torch.isfinite(target).all() or not torch.isfinite(total).all() or (total <= 0).any():
+        raise ValueError("A local repair must have a finite target and change at least one FM1 component")
+    return target, mask / total
+
+
+def _normalized_mse(prediction, target, component_weights=None):
     error = prediction - target
+    if component_weights is not None:
+        normalizer = (error.detach().abs() * component_weights).sum(dim=(-2, -1)).clamp_min(1e-5)
+        return (error.square() * component_weights).sum(dim=(-2, -1)) / normalizer
     normalizer = error.detach().abs().mean(dim=(-2, -1)).clamp_min(1e-5)
     return error.square().mean(dim=(-2, -1)) / normalizer
 
 
 def nft_loss(current_gen, old_gen, scene_features, ego_status, terminal, weights, beta=1.0,
-             candidate_multipliers=None):
+             candidate_multipliers=None, component_weights=None):
     """Train on one encoded rollout [T,4] and one positive probability per row."""
     if not math.isfinite(beta) or beta <= 0:
         raise ValueError("NFT beta must be positive and finite")
@@ -30,6 +72,14 @@ def nft_loss(current_gen, old_gen, scene_features, ego_status, terminal, weights
         raise ValueError("Expected one finite nonnegative loss multiplier per candidate")
 
     target = terminal.detach().float()
+    if component_weights is not None:
+        component_weights = component_weights.detach().to(target)
+        if component_weights.shape != target.shape or (component_weights < 0).any():
+            raise ValueError("Expected nonnegative per-component loss weights matching the encoded targets")
+        totals = component_weights.sum(dim=(-2, -1), keepdim=True)
+        if not torch.isfinite(totals).all() or (totals <= 0).any():
+            raise ValueError("Every trajectory needs a finite positive total component weight")
+        component_weights = component_weights / totals
     context = scene_features.detach()
     ego = ego_status.detach()
     r = weights.detach().to(target)
@@ -38,8 +88,8 @@ def nft_loss(current_gen, old_gen, scene_features, ego_status, terminal, weights
         anchor = old_gen.predict_data(state, sigma, *old_gen.conditioning_inputs(context, ego)).float()
     prediction = current_gen.predict_data(state, sigma, *current_gen.conditioning_inputs(context, ego)).float()
     delta = prediction - anchor
-    positive = _normalized_mse(anchor + beta * delta, target)
-    negative = _normalized_mse(anchor - beta * delta, target)
+    positive = _normalized_mse(anchor + beta * delta, target, component_weights)
+    negative = _normalized_mse(anchor - beta * delta, target, component_weights)
     candidate_loss = r * positive + (1 - r) * negative
     if candidate_multipliers is not None:
         candidate_loss = candidate_loss * candidate_multipliers.detach().to(candidate_loss)

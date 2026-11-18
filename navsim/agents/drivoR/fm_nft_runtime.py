@@ -1,6 +1,6 @@
 """Frozen FM1 scene encoding, train-only NAVSIM input and reference-paired v1 rewards."""
 from concurrent.futures import ThreadPoolExecutor
-from functools import lru_cache
+from functools import lru_cache, partial
 from pathlib import Path
 import os
 import pickle
@@ -160,7 +160,7 @@ class FM1PDMReward:
         self.pose_sampling = TrajectorySampling(num_poses=8, interval_length=0.5)
         self.num_workers = num_workers
 
-    def _score_scene(self, token, poses, scheme_b_route=None):
+    def _score_scene(self, token, poses, scheme_b_route=None, *, repair_all_scenes=False):
         cache = self.cache.get_from_token(token)
         if not hasattr(cache, "trajectory"):
             raise ValueError(f"Expected full NAVSIM-v1 reference metric cache for {token}")
@@ -196,7 +196,7 @@ class FM1PDMReward:
             return metrics
 
         # The logged expert is the last proposal; index zero in simulated is the native reference.
-        map_name, maps_root = scheme_b_route
+        map_name, maps_root = scheme_b_route[:2]
         eligible = (nc[:-1] == 1) & (dac[:-1] == 1) & (ttc[:-1] == 1)
         eligible &= total[:-1] >= total[-1] + 0.01 - 1e-6
         eligible &= normalized[:-1] >= normalized[-1] - 1e-6
@@ -208,6 +208,13 @@ class FM1PDMReward:
             eligible = select_scheme_b_geometry(
                 cache, map_name, maps_root, simulated[1:-1], simulated[-1], eligible,
             )
+        if len(scheme_b_route) == 3 and scheme_b_route[2]:
+            from navsim.agents.drivoR.fm_nft_repair import find_road_repair
+
+            repair = find_road_repair(cache, map_name, maps_root, poses, simulated, metrics,
+                                      scorer._progress_raw.copy(), simulator, scorer, self.pose_sampling,
+                                      repair_all_scenes=repair_all_scenes)
+            return metrics, eligible, repair
         return metrics, eligible
 
     @staticmethod
@@ -218,12 +225,13 @@ class FM1PDMReward:
             raise ValueError(f"Expected finite scene trajectories [B,K,8,3], got {poses.shape}")
         return poses
 
-    def _score_scenes(self, tokens, poses, scheme_b_routes=None):
+    def _score_scenes(self, tokens, poses, scheme_b_routes=None, *, repair_all_scenes=False):
         routes = [None] * len(tokens) if scheme_b_routes is None else scheme_b_routes
+        score_scene = partial(self._score_scene, repair_all_scenes=True) if repair_all_scenes else self._score_scene
         if self.num_workers > 1 and len(tokens) > 1:
             with ThreadPoolExecutor(max_workers=min(self.num_workers, len(tokens))) as pool:
-                return list(pool.map(self._score_scene, tokens, poses, routes))
-        return [self._score_scene(token, scene, route) for token, scene, route in zip(tokens, poses, routes)]
+                return list(pool.map(score_scene, tokens, poses, routes))
+        return [score_scene(token, scene, route) for token, scene, route in zip(tokens, poses, routes)]
 
     @staticmethod
     def _metric_tensors(tokens, metrics):
@@ -236,19 +244,26 @@ class FM1PDMReward:
         poses = self._poses_array(tokens, trajectories)
         return self._metric_tensors(tokens, self._score_scenes(tokens, poses))
 
-    def score_scheme_b_batch(self, index, tokens, trajectories, *, maps_root=None):
+    def score_scheme_b_batch(self, index, tokens, trajectories, *, maps_root=None, road_repair=False,
+                             repair_all_scenes=False):
         """Score old candidates and logged experts and select all qualified old positives in one simulation."""
+        if repair_all_scenes and not road_repair:
+            raise ValueError("repair_all_scenes requires road_repair=True")
         poses = self._poses_array(tokens, trajectories)
         expert_poses, map_names = _logged_experts(index, tokens)
         combined = np.concatenate((poses, expert_poses.numpy()[:, None]), axis=1)
         root = maps_root or os.environ.get("NUPLAN_MAPS_ROOT")
-        routes = [(name, str(root or index[token].sensor_blobs.parents[1] / "maps"))
+        routes = [(name, str(root or index[token].sensor_blobs.parents[1] / "maps"), road_repair)
                   for token, name in zip(tokens, map_names)]
-        metrics, masks = zip(*self._score_scenes(tokens, combined, routes))
+        results = self._score_scenes(tokens, combined, routes, repair_all_scenes=repair_all_scenes)
+        metrics, masks = zip(*(row[:2] for row in results))
         scores = self._metric_tensors(tokens, metrics)
         candidates = {key: value[:, :-1] for key, value in scores.items()}
         experts = {key: value[:, -1:] for key, value in scores.items()}
-        return candidates, expert_poses, experts, torch.from_numpy(np.stack(masks))
+        ordinary = (candidates, expert_poses, experts, torch.from_numpy(np.stack(masks)))
+        if road_repair:
+            return (*ordinary, [row[2] for row in results])
+        return ordinary
 
 
 def make_reward(metric_cache, reward_workers=0):

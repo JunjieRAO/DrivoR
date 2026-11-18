@@ -13,7 +13,7 @@ K = 64
 STRATA = {"1-4": (1, 4), "5-16": (5, 16), "0": (0, 0), "17-64": (17, 64), "all": (0, 64)}
 
 
-def load_bank(directory, labels):
+def load_bank(directory, labels, *, quality=None):
     summary = json.loads((directory / "summary.json").read_text())
     cfg = summary["configuration"]
     if cfg["split"] != "navtest" or cfg["num_candidates"] != K:
@@ -34,6 +34,9 @@ def load_bank(directory, labels):
         raise ValueError(f"Missing scene rows in {directory}")
     row_index = {token: i for i, token in enumerate(tokens)}
     counts = {label: np.empty(len(tokens), dtype=np.int16) for label in labels}
+    if quality is not None:
+        for label in labels:
+            quality[label] = np.empty((len(tokens), 2), dtype=np.float64)
     seen = np.zeros(len(tokens), dtype=bool)
     baseline_masks = np.empty((len(tokens), K // 8), dtype=np.uint8)
     for shard in sorted(directory.glob("rank-*/candidates-*.npz")):
@@ -55,6 +58,11 @@ def load_bank(directory, labels):
                     raise ValueError(f"Invalid safety scores in {shard} for {label}")
                 safe = (cols == 1).all(axis=-1)
                 counts[label][rows] = safe.sum(axis=-1)
+                if quality is not None:
+                    values = np.take(scores[:, policies.index(label)], [keys.index("ep"), keys.index("score")], axis=-1)
+                    if not np.isfinite(values).all() or np.any((values < 0) | (values > 1)):
+                        raise ValueError(f"Invalid EP or PDMS in {shard} for {label}")
+                    quality[label][rows] = values.mean(axis=1, dtype=np.float64)
                 if label == "baseline":
                     baseline_masks[rows] = np.packbits(safe, axis=-1)
     if not seen.all():
@@ -84,11 +92,16 @@ def paired_changes(control, treatment, log_index, bootstrap_weights):
             "fewer_safe_candidates_scenes": int((fraction < 0).sum())}
 
 
-def summarize(grouping_dir, control_dir, treatment_dir, bootstrap_samples, rounds=ROUNDS, treatment_label="safety25"):
+def summarize(grouping_dir, control_dir, treatment_dir, bootstrap_samples, rounds=ROUNDS, treatment_label="safety25",
+              control_label="expert", include_quality=False):
+    if not control_label.strip() or not treatment_label.strip() or control_label == treatment_label:
+        raise ValueError("Control and treatment labels must be nonempty and distinct")
     g, logs, group, _ = load_bank(grouping_dir, ("baseline",))
     policies = ("baseline", *rounds)
-    c, control_logs, control, base_c = load_bank(control_dir, policies)
-    t, treatment_logs, treatment, base_t = load_bank(treatment_dir, policies)
+    control_quality = {} if include_quality else None
+    treatment_quality = {} if include_quality else None
+    c, control_logs, control, base_c = load_bank(control_dir, policies, quality=control_quality)
+    t, treatment_logs, treatment, base_t = load_bank(treatment_dir, policies, quality=treatment_quality)
     for key in ("base_checkpoint", "agent_config", "data_root", "metric_cache", "inference_steps", "noise_std"):
         if not (g[key] == c[key] == t[key]):
             raise ValueError(f"Different {key} across evaluation runs")
@@ -105,6 +118,8 @@ def summarize(grouping_dir, control_dir, treatment_dir, bootstrap_samples, round
               "grouping": "Count of safe candidates among the 64 original FM1 draws from the independent grouping seed",
               "bootstrap": {"unit": "driving log within stratum", "samples": bootstrap_samples, "seed": 19},
               "strata": {}}
+    if include_quality:
+        report["quality"] = "EP and PDMS on [0,1], averaged over all 64 candidates per scene and then over the fixed stratum. Baseline uses the control measurement run."
     for name, (lo, hi) in STRATA.items():
         mask = (group["baseline"] >= lo) & (group["baseline"] <= hi)
         names, idx = np.unique(log_names[mask], return_inverse=True)
@@ -113,17 +128,25 @@ def summarize(grouping_dir, control_dir, treatment_dir, bootstrap_samples, round
         if not mask.any():
             continue
         entry["baseline"] = rates(control["baseline"][mask])
+        if include_quality:
+            entry["baseline"]["mean_ep"], entry["baseline"]["mean_pdms"] = control_quality["baseline"][mask].mean(axis=0).tolist()
         n = len(names)
         weights = None
         if n >= 2 and bootstrap_samples:
             weights = np.random.default_rng(19).multinomial(n, np.full(n, 1 / n), size=bootstrap_samples)
         for round_name in rounds:
             a, b = control[round_name][mask], treatment[round_name][mask]
-            entry["rounds"][round_name] = {
-                "expert": rates(a),
+            delta_label = f"{treatment_label}_minus_{control_label}"
+            row = entry["rounds"][round_name] = {
+                control_label: rates(a),
                 treatment_label: rates(b),
-                f"{treatment_label}_minus_expert": paired_changes(a, b, idx, weights),
+                delta_label: paired_changes(a, b, idx, weights),
             }
+            if include_quality:
+                qa = control_quality[round_name][mask]
+                qb = treatment_quality[round_name][mask]
+                for label, values in ((control_label, qa), (treatment_label, qb), (delta_label, qb - qa)):
+                    row[label]["mean_ep"], row[label]["mean_pdms"] = values.mean(axis=0).tolist()
     return report
 
 
@@ -136,27 +159,40 @@ def main():
                         help="Compare the specified checkpoint rounds in both measurement runs")
     parser.add_argument("--treatment-label", default="safety25",
                         help="Name for the treatment in the JSON report and table")
+    parser.add_argument("--control-label", default="expert", help="Name for the control in the JSON report and table")
+    parser.add_argument("--include-quality", action="store_true",
+                        help="Report mean EP and PDMS on [0,1] over all 64 candidates in each fixed stratum")
     args = parser.parse_args()
-    if not args.treatment_label.strip() or args.treatment_label == "expert":
-        parser.error("--treatment-label must be nonempty and distinct from expert")
+    if not args.treatment_label.strip() or not args.control_label.strip() or args.treatment_label == args.control_label:
+        parser.error("--treatment-label and --control-label must be nonempty and distinct")
     if args.bootstrap_samples < 0:
         parser.error("--bootstrap-samples must be nonnegative")
     report = summarize(args.grouping_dir, args.control_dir, args.treatment_dir, args.bootstrap_samples,
-                       rounds=args.rounds, treatment_label=args.treatment_label)
+                       rounds=args.rounds, treatment_label=args.treatment_label, control_label=args.control_label,
+                       include_quality=args.include_quality)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     tmp = args.output.with_suffix(args.output.suffix + ".tmp")
     tmp.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n")
     tmp.replace(args.output)
-    pair = f"(expert -> {args.treatment_label}, delta pp)"
+    pair = f"({args.control_label} -> {args.treatment_label}, delta pp)"
     print(f"stratum  scenes  round      safe % {pair}    SafeHit@64 % {pair}    gained/lost hits")
     for name, entry in report["strata"].items():
         for round_name, row in entry["rounds"].items():
-            a, b = row["expert"], row[args.treatment_label]
-            d = row[f"{args.treatment_label}_minus_expert"]
+            a, b = row[args.control_label], row[args.treatment_label]
+            d = row[f"{args.treatment_label}_minus_{args.control_label}"]
             print(f"{name:>7} {entry['scenes']:7d}  {round_name}     "
                   f"{a['safe_fraction_pct']:6.2f} -> {b['safe_fraction_pct']:6.2f} ({d['safe_fraction_pp']:+.2f})"
                   f"                   {a['safe_hit_at_64_pct']:6.2f} -> {b['safe_hit_at_64_pct']:6.2f} "
                   f"({d['safe_hit_at_64_pp']:+.2f})         {d['gained_safe_hit_scenes']}/{d['lost_safe_hit_scenes']}")
+    if args.include_quality:
+        trio = f"(FM1 / {args.control_label} / {args.treatment_label})"
+        print(f"stratum  scenes  round      mean EP {trio}    mean PDMS {trio}    [0,1], all 64")
+        for name, entry in report["strata"].items():
+            for round_name, row in entry["rounds"].items():
+                models = (entry["baseline"], row[args.control_label], row[args.treatment_label])
+                ep = " / ".join(f"{m['mean_ep']:.4f}" for m in models)
+                pdms = " / ".join(f"{m['mean_pdms']:.4f}" for m in models)
+                print(f"{name:>7} {entry['scenes']:7d}  {round_name}     {ep}    {pdms}")
     print(f"Saved {args.output}")
 
 

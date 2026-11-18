@@ -2,10 +2,16 @@
 set -euo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
-mode="${1:-scheme_b}"
+mode="${1:-road_round}"
 duration="${2:-round100}"
 
-if [[ "$mode" == scheme_b ]]; then
+if [[ "$mode" == road_round ]]; then
+  experiment="fm1_nft_k64_road_round_4s_pos20_6_1_type1_2_2"
+  objective=(--training-scheme scheme-b-road-repair-all)
+elif [[ "$mode" == road_repair ]]; then
+  experiment="fm1_nft_k64_scheme_b_road_center"
+  objective=(--training-scheme scheme-b-road-repair)
+elif [[ "$mode" == scheme_b ]]; then
   experiment="fm1_nft_k64_scheme_b_all"
   objective=(--training-scheme scheme-b)
 else
@@ -20,15 +26,15 @@ else
     expert_rare4|expert_rare) rare_good_max_safe=4; rare_good_loss_share=0.10 ;;
     expert) ;;
     control) expert_loss_weight=0 ;;
-    *) printf 'Usage: bash %s [scheme_b|expert_safety25|expert_rare16|expert_rare4|expert_rare|expert|control] [epoch1|round100]\n' "$0" >&2; exit 2 ;;
+    *) printf 'Usage: bash %s [road_round|road_repair|scheme_b|expert_safety25|expert_rare16|expert_rare4|expert_rare|expert|control] [epoch1|round100]\n' "$0" >&2; exit 2 ;;
   esac
   objective=(--expert-loss-weight "$expert_loss_weight" --rare-good-loss-share "$rare_good_loss_share"
              --rare-good-max-safe "$rare_good_max_safe" --safety-aux-weight "$safety_aux_weight")
 fi
 
 case "$duration" in
-  epoch1)   schedule=(--epochs 1 --save-rounds 500 600 665) ;;
-  round100) schedule=(--rounds 100 --save-rounds 25 50 100) ;;
+  epoch1)   schedule=(--epochs 1 --save-rounds 665) ;;
+  round100) schedule=(--rounds 100 --save-rounds 100) ;;
   *) printf 'Unknown duration %s (expected epoch1 or round100)\n' "$duration" >&2; exit 2 ;;
 esac
 
