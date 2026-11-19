@@ -18,7 +18,7 @@ from torch.utils.data import default_collate
 from navsim.common.dataclasses import AgentInput, Scene, Trajectory
 from navsim.common.dataloader import MetricCacheLoader
 from navsim.evaluate.pdm_score import get_trajectory_as_array, transform_trajectory
-from navsim.planning.simulation.planner.pdm_planner.utils.pdm_enums import MultiMetricIndex, WeightedMetricIndex
+from navsim.planning.simulation.planner.pdm_planner.utils.pdm_enums import EgoAreaIndex, MultiMetricIndex, WeightedMetricIndex
 from navsim.planning.simulation.planner.pdm_planner.utils.pdm_geometry_utils import convert_absolute_to_relative_se2_array
 
 
@@ -151,6 +151,52 @@ def expert_poses_batch(index, tokens):
     return poses
 
 
+NEGATIVE_EVENT_WINDOW_SECONDS = (-2.0, 0.5)
+
+
+class FailureWindows(NamedTuple):
+    step_weights: torch.Tensor  # [K,8], normalized per unsafe candidate, zero for safe candidates
+    dac_candidates: int
+    dac_frames: int
+    dac_frames_outside: int
+    dac_longest_span_sum_s: float
+
+
+def first_failure_windows(scorer, pose_sampling, nc, dac, ttc):
+    """Time overlap of the union of first-failure windows on the native PDM grid."""
+    # The native reference is first and the logged expert last. Neither is an x-.
+    offroad = scorer._ego_areas[1:-1, :, EgoAreaIndex.NON_DRIVABLE_AREA]
+    first_dac = np.where(offroad.any(axis=1), offroad.argmax(axis=1), np.inf)
+    first = np.column_stack((scorer._collision_time_idcs[1:-1], first_dac, scorer._ttc_time_idcs[1:-1]))
+    failed = np.column_stack((nc != 1, dac != 1, ttc != 1))
+    frame_count = offroad.shape[1]
+    if (not np.array_equal(np.isfinite(first), failed)
+            or not ((first[failed] >= 0) & (first[failed] < frame_count)).all()):
+        raise ValueError("First failure frames disagree with original candidate safety scores")
+
+    dt = scorer.proposal_sampling.interval_length
+    durations = np.array([pose_sampling.interval_length, *NEGATIVE_EVENT_WINDOW_SECONDS])
+    ticks = np.rint(durations / dt).astype(int)
+    step, start_offset, end_offset = ticks
+    if (not np.allclose(ticks * dt, durations)
+            or frame_count != pose_sampling.num_poses * step + 1):
+        raise ValueError("Failure windows and FM1 poses must align with the PDM sampling grid")
+    frames = np.arange(frame_count)
+    left = first[:, :, None] + start_offset
+    right = first[:, :, None] + end_offset
+    # Each active tick represents [j*dt, (j+1)*dt). The union counts overlap once.
+    intervals = ((left <= frames[:-1]) & (frames[:-1] < right)).any(axis=1)
+    mass = intervals.reshape(len(nc), pose_sampling.num_poses, step).sum(axis=2)
+    weights = mass / mass.sum(axis=1, keepdims=True).clip(min=1)
+
+    covered_frames = ((left <= frames) & (frames <= right)).any(axis=1)
+    last_clear = np.maximum.accumulate(np.where(offroad, -1, frames), axis=1)
+    # Span between first and last sample of the longest uninterrupted off-road run.
+    longest = ((frames - last_clear).max(axis=1) - 1).clip(min=0) * dt
+    return FailureWindows(torch.from_numpy(weights.astype(np.float32)), int(offroad.any(axis=1).sum()),
+                          int(offroad.sum()), int((offroad & ~covered_frames).sum()), float(longest.sum()))
+
+
 class FM1PDMReward:
     """Simulate all proposals once per scene, then compute independent K=1 PDM scores."""
 
@@ -160,7 +206,7 @@ class FM1PDMReward:
         self.pose_sampling = TrajectorySampling(num_poses=8, interval_length=0.5)
         self.num_workers = num_workers
 
-    def _score_scene(self, token, poses, scheme_b_route=None, *, repair_all_scenes=False):
+    def _score_scene(self, token, poses, scheme_b_route=None, *, repair_all_scenes=False, failure_windows=False):
         cache = self.cache.get_from_token(token)
         if not hasattr(cache, "trajectory"):
             raise ValueError(f"Expected full NAVSIM-v1 reference metric cache for {token}")
@@ -211,9 +257,14 @@ class FM1PDMReward:
         if len(scheme_b_route) == 3 and scheme_b_route[2]:
             from navsim.agents.drivoR.fm_nft_repair import find_road_repair
 
+            # Repair scoring reuses this scorer and overwrites its per-proposal event frames.
+            if failure_windows:
+                events = first_failure_windows(scorer, self.pose_sampling, nc[:-1], dac[:-1], ttc[:-1])
             repair = find_road_repair(cache, map_name, maps_root, poses, simulated, metrics,
                                       scorer._progress_raw.copy(), simulator, scorer, self.pose_sampling,
                                       repair_all_scenes=repair_all_scenes)
+            if failure_windows:
+                return metrics, eligible, repair, events
             return metrics, eligible, repair
         return metrics, eligible
 
@@ -225,9 +276,11 @@ class FM1PDMReward:
             raise ValueError(f"Expected finite scene trajectories [B,K,8,3], got {poses.shape}")
         return poses
 
-    def _score_scenes(self, tokens, poses, scheme_b_routes=None, *, repair_all_scenes=False):
+    def _score_scenes(self, tokens, poses, scheme_b_routes=None, *, repair_all_scenes=False, failure_windows=False):
         routes = [None] * len(tokens) if scheme_b_routes is None else scheme_b_routes
         score_scene = partial(self._score_scene, repair_all_scenes=True) if repair_all_scenes else self._score_scene
+        if failure_windows:
+            score_scene = partial(score_scene, failure_windows=True)
         if self.num_workers > 1 and len(tokens) > 1:
             with ThreadPoolExecutor(max_workers=min(self.num_workers, len(tokens))) as pool:
                 return list(pool.map(score_scene, tokens, poses, routes))
@@ -245,22 +298,27 @@ class FM1PDMReward:
         return self._metric_tensors(tokens, self._score_scenes(tokens, poses))
 
     def score_scheme_b_batch(self, index, tokens, trajectories, *, maps_root=None, road_repair=False,
-                             repair_all_scenes=False):
+                             repair_all_scenes=False, failure_windows=False):
         """Score old candidates and logged experts and select all qualified old positives in one simulation."""
         if repair_all_scenes and not road_repair:
             raise ValueError("repair_all_scenes requires road_repair=True")
+        if failure_windows and not repair_all_scenes:
+            raise ValueError("failure_windows requires the all-scene road repair scheme")
         poses = self._poses_array(tokens, trajectories)
         expert_poses, map_names = _logged_experts(index, tokens)
         combined = np.concatenate((poses, expert_poses.numpy()[:, None]), axis=1)
         root = maps_root or os.environ.get("NUPLAN_MAPS_ROOT")
         routes = [(name, str(root or index[token].sensor_blobs.parents[1] / "maps"), road_repair)
                   for token, name in zip(tokens, map_names)]
-        results = self._score_scenes(tokens, combined, routes, repair_all_scenes=repair_all_scenes)
+        results = self._score_scenes(tokens, combined, routes, repair_all_scenes=repair_all_scenes,
+                                    failure_windows=failure_windows)
         metrics, masks = zip(*(row[:2] for row in results))
         scores = self._metric_tensors(tokens, metrics)
         candidates = {key: value[:, :-1] for key, value in scores.items()}
         experts = {key: value[:, -1:] for key, value in scores.items()}
         ordinary = (candidates, expert_poses, experts, torch.from_numpy(np.stack(masks)))
+        if failure_windows:
+            return (*ordinary, [row[2] for row in results], [row[3] for row in results])
         if road_repair:
             return (*ordinary, [row[2] for row in results])
         return ordinary

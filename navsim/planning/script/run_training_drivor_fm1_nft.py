@@ -19,7 +19,9 @@ from torch import nn
 from torch.nn.parallel import DistributedDataParallel
 
 from navsim.agents.drivoR.fm_nft_loss import make_repair_target, nft_loss
-from navsim.agents.drivoR.fm_nft_runtime import expert_poses_batch, load_agent, load_train_index, make_reward, scene_inputs
+from navsim.agents.drivoR.fm_nft_runtime import (
+    NEGATIVE_EVENT_WINDOW_SECONDS, expert_poses_batch, load_agent, load_train_index, make_reward, scene_inputs,
+)
 
 
 HIGH_PDM = 0.90
@@ -40,6 +42,8 @@ def arguments():
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--training-scheme", choices=("legacy", *SCHEME_B_MODES), default="legacy",
                         help="Legacy PDMS, Scheme B, or Scheme B with all-unsafe/all-scene road repairs")
+    parser.add_argument("--negative-event-windows", action="store_true",
+                        help="Mask all unsafe rollout losses around their first NC/DAC/TTC failures")
     duration = parser.add_mutually_exclusive_group()
     duration.add_argument("--rounds", type=int, help="Number of optimizer rounds (default: 100 when --epochs is omitted)")
     duration.add_argument("--epochs", type=int, help="Complete shuffled passes through the eligible training scenes")
@@ -70,6 +74,8 @@ def arguments():
     parser.add_argument("--max-grad-norm", type=float, default=1.0)
     parser.add_argument("--device", choices=("cuda", "cpu"), default="cuda")
     args = parser.parse_args()
+    if args.negative_event_windows and args.training_scheme != ALL_SCENE_REPAIR:
+        parser.error("--negative-event-windows requires --training-scheme scheme-b-road-repair-all")
     if args.training_scheme == ALL_SCENE_REPAIR and args.num_candidates != 64:
         parser.error("round-budget repair requires 64 FM1 candidates per scene")
     if args.rounds is None and args.epochs is None:
@@ -188,6 +194,7 @@ class RepairRows:
     slots: list = field(default_factory=list)
     targets: list = field(default_factory=list)
     masks: list = field(default_factory=list)
+    failure_windows: list = field(default_factory=list)  # one entry per scene in rollout order
     seed_candidates: int = 0
     seed_scenes: int = 0
     generated: int = 0
@@ -236,6 +243,8 @@ def collect(agent, old, scorer, index, tokens, args, device):
     scheme_b = scheme in SCHEME_B_MODES
     repairs = RepairRows() if scheme in ROAD_REPAIR_SCHEMES else None
     repair_options = {"repair_all_scenes": True} if scheme == ALL_SCENE_REPAIR else {}
+    if getattr(args, "negative_event_windows", False):
+        repair_options["failure_windows"] = True
     qualified_batches = []
     for start in range(0, len(tokens), args.rollout_batch_size):
         batch = tokens[start:start + args.rollout_batch_size]
@@ -248,8 +257,10 @@ def collect(agent, old, scorer, index, tokens, args, device):
             if repairs is None:
                 scores, poses, expert_scores, qualified = scorer.score_scheme_b_batch(index, batch, trajectories.cpu())
             else:
-                scores, poses, expert_scores, qualified, results = scorer.score_scheme_b_batch(
+                scores, poses, expert_scores, qualified, results, *events = scorer.score_scheme_b_batch(
                     index, batch, trajectories.cpu(), road_repair=True, **repair_options)
+                if events:
+                    repairs.failure_windows.extend(events[0])
                 for i, result in enumerate(results):
                     seeds = result if scheme == ALL_SCENE_REPAIR else [result]
                     repairs.record_scene(seeds, start + i, encoded[i], trajectories[i], old.delta_std)
@@ -435,6 +446,9 @@ def optimize_scheme_b(args, agent, policy, current, old, scorer, index, tokens, 
     scheme = getattr(args, "training_scheme", "legacy")
     with_repair = scheme in ROAD_REPAIR_SCHEMES
     all_scenes = scheme == ALL_SCENE_REPAIR
+    event_windows = getattr(args, "negative_event_windows", False)
+    if event_windows:
+        event_stats = torch.zeros(4, dtype=torch.float64, device=device)
     repair_stats = torch.zeros(14, dtype=torch.float64, device=device) if with_repair else None
     if all_scenes:
         # Strided rollouts give each rank exclusive ownership of its global scene rows.
@@ -490,13 +504,29 @@ def optimize_scheme_b(args, agent, policy, current, old, scorer, index, tokens, 
         terminals = torch.cat((terminal[scene_ids, slots], experts))
         rows = (scene, ego, terminals, row_scene_ids, weights, multipliers)
         if with_repair:
+            if event_windows or repairs.scene_ids:
+                masks = torch.ones_like(terminals)
+            if event_windows:
+                events = repairs.failure_windows
+                step_weights = torch.stack([event.step_weights for event in events])
+                if step_weights.shape != (len(local_tokens), k, terminal.size(2)) or not torch.allclose(
+                        step_weights.sum(-1), (~safe).float()):
+                    raise ValueError("Every original unsafe candidate needs one normalized event window")
+                negative_rows, = (~safe[scene_ids, slots]).nonzero(as_tuple=True)
+                step_mass = step_weights[scene_ids[negative_rows], slots[negative_rows]]
+                masks[negative_rows] = step_mass.unsqueeze(-1) / terminal.size(-1)
+                rows = (*rows, masks)
+                event_stats = torch.tensor([sum(e.dac_candidates for e in events), sum(e.dac_frames for e in events),
+                                            sum(e.dac_frames_outside for e in events),
+                                            sum(e.dac_longest_span_sum_s for e in events)],
+                                           dtype=torch.float64, device=device)
             if repairs.scene_ids:
                 # The negative keeps its original row and round-wide mass.
                 repaired = torch.stack(repairs.targets)
                 local_masks = torch.stack(repairs.masks)
-                negative_rows = torch.searchsorted(scene_ids * k + slots, repair_ids * k + repair_slots)
-                masks = torch.ones_like(terminals)
-                masks[negative_rows] = local_masks
+                if not event_windows:
+                    negative_rows = torch.searchsorted(scene_ids * k + slots, repair_ids * k + repair_slots)
+                    masks[negative_rows] = local_masks
                 repairs_per_scene = torch.bincount(repair_ids, minlength=len(local_tokens))
                 repair_mass = k * repair_share[repair_ids] / repairs_per_scene[repair_ids]
                 multipliers = torch.cat((multipliers, repair_mass))
@@ -569,6 +599,15 @@ def optimize_scheme_b(args, agent, policy, current, old, scorer, index, tokens, 
                     "unsafe_loss_fraction": negative, "total_loss_fraction": positive + negative,
                 }
             repair_metrics["repair_by_safe_count"] = group_metrics
+    if event_windows:
+        if world > 1:
+            dist.all_reduce(event_stats)
+        dac_rows, dac_frames, outside, span_sum = event_stats.tolist()
+        repair_metrics.update(negative_event_window_candidates=global_negatives,
+                              dac_failed_candidates=int(dac_rows), dac_offroad_frames=int(dac_frames),
+                              dac_offroad_frames_outside_window=int(outside),
+                              dac_offroad_fraction_outside_window=outside / dac_frames if dac_frames else None,
+                              dac_mean_longest_offroad_span_s=span_sum / dac_rows if dac_rows else None)
     return {
         "scenes_in_round": global_scenes, "candidates_in_round": total,
         "rollout_mean_pdm": mean, "rollout_pdm_std": math.sqrt(max(0.0, square_sum / total - mean ** 2)),
@@ -714,6 +753,10 @@ def train(args):
                                 positive_allocation="eligible scene coefficient, weighted available types, "
                                                     "equal trajectories per type",
                                 positive_fallback="exclude scenes without positives; empty round pools carry zero weight")
+                if getattr(args, "negative_event_windows", False):
+                    metadata.update(repair_negative_mask="first-failure windows for every unsafe seed, paired or unpaired",
+                                    negative_window_seconds=list(NEGATIVE_EVENT_WINDOW_SECONDS), negative_window_merge="union",
+                                    negative_window_channels="equal", repair_positive_mask="encoded repair change")
             else:
                 metadata.update(repair_share_per_accepted_scene=0.10, expert_share_per_accepted_scene=0.30)
     else:
