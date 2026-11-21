@@ -8,16 +8,21 @@ import math
 import os
 import random
 import tempfile
-from contextlib import nullcontext
+import time
+from contextlib import ExitStack, contextmanager, nullcontext
 from datetime import timedelta
 from pathlib import Path
 from dataclasses import dataclass, field
 
+import numpy as np
 import torch
 import torch.distributed as dist
 from torch import nn
 from torch.nn.parallel import DistributedDataParallel
 
+from navsim.agents.drivoR.fm_nft_checkpoint import (
+    gather_rng_states, load_training_checkpoint, restore_training_checkpoint, training_state,
+)
 from navsim.agents.drivoR.fm_nft_loss import make_repair_target, nft_loss
 from navsim.agents.drivoR.fm_nft_runtime import (
     NEGATIVE_EVENT_WINDOW_SECONDS, expert_poses_batch, load_agent, load_train_index, make_reward, scene_inputs,
@@ -33,19 +38,24 @@ ALL_SCENE_REPAIR = "scheme-b-road-repair-all"
 ROAD_REPAIR_SCHEMES = ("scheme-b-road-repair", ALL_SCENE_REPAIR)
 SCHEME_B_MODES = ("scheme-b", *ROAD_REPAIR_SCHEMES)
 POSITIVE_SCENE_WEIGHTS = {"0-4": 20, "5-16": 20, "17-32": 6, "33-64": 1}
-POSITIVE_TYPE_WEIGHTS = {"expert": 1, "old": 2, "repair": 2}
+POSITIVE_TYPE_WEIGHTS = {"expert": 1, "old": 2, "repair": 1}
 
 
 def arguments():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("base-checkpoint", "agent-config", "data-root", "metric-cache", "output-dir"):
         parser.add_argument("--" + name, type=Path, required=True)
+    parser.add_argument("--resume-from", type=Path, help="Resume a full training checkpoint in its run directory")
     parser.add_argument("--training-scheme", choices=("legacy", *SCHEME_B_MODES), default="legacy",
                         help="Legacy PDMS, Scheme B, or Scheme B with all-unsafe/all-scene road repairs")
     parser.add_argument("--negative-event-windows", action="store_true",
                         help="Mask all unsafe rollout losses around their first NC/DAC/TTC failures")
+    parser.add_argument("--fast-repair-search", action="store_true",
+                        help="Search 64 diverse repairs then refine 64 neighbors, with exhaustive fallback on a miss")
+    parser.add_argument("--event-repair-search", action="store_true",
+                        help="Try lateral and longitudinal repairs for NC/TTC; retain the fast DAC-only search")
     duration = parser.add_mutually_exclusive_group()
-    duration.add_argument("--rounds", type=int, help="Number of optimizer rounds (default: 100 when --epochs is omitted)")
+    duration.add_argument("--rounds", type=int, help="Total optimizer rounds including completed rounds (default: 100 when --epochs is omitted)")
     duration.add_argument("--epochs", type=int, help="Complete shuffled passes through the eligible training scenes")
     parser.add_argument("--scenes-per-round", type=int, default=128)
     parser.add_argument("--num-candidates", type=int, default=64)
@@ -74,6 +84,10 @@ def arguments():
     parser.add_argument("--max-grad-norm", type=float, default=1.0)
     parser.add_argument("--device", choices=("cuda", "cpu"), default="cuda")
     args = parser.parse_args()
+    if args.event_repair_search and args.training_scheme != ALL_SCENE_REPAIR:
+        parser.error("--event-repair-search requires --training-scheme scheme-b-road-repair-all")
+    if args.fast_repair_search and args.training_scheme != ALL_SCENE_REPAIR:
+        parser.error("--fast-repair-search requires --training-scheme scheme-b-road-repair-all")
     if args.negative_event_windows and args.training_scheme != ALL_SCENE_REPAIR:
         parser.error("--negative-event-windows requires --training-scheme scheme-b-road-repair-all")
     if args.training_scheme == ALL_SCENE_REPAIR and args.num_candidates != 64:
@@ -194,10 +208,13 @@ class RepairRows:
     slots: list = field(default_factory=list)
     targets: list = field(default_factory=list)
     masks: list = field(default_factory=list)
+    quality: list = field(default_factory=list)  # (repair PDMS, expert PDMS, 0.5 s error, 1 s error)
     failure_windows: list = field(default_factory=list)  # one entry per scene in rollout order
     seed_candidates: int = 0
     seed_scenes: int = 0
     generated: int = 0
+    evaluated: int = 0
+    exhaustive_fallbacks: int = 0
     four_second_scenes: int = 0
     mean_distance_sum: float = 0.0
     terminal_distance_sum: float = 0.0
@@ -205,11 +222,23 @@ class RepairRows:
     comparable_seeds: int = 0
     center_delta_sum: float = 0.0
     end_delta_sum: float = 0.0
+    # Per exclusive failure mask (NC=1, DAC=2, TTC=4): seeds, accepted, scenes.
+    failure_counts: list = field(default_factory=lambda: [[0, 0, 0] for _ in range(8)])
+    rollout_seconds: float = 0.0
+    scoring_repair_seconds: float = 0.0
 
     def record_scene(self, results, scene_id, encoded, decoded, delta_std):
         self.seed_scenes += any(r.seed_index is not None for r in results)
         self.four_second_scenes += any(r.passed_four > 0 for r in results)
+        seen_masks = set()
         for result in results:
+            if result.seed_index is not None:
+                mask = getattr(result, "fail_mask", 2)
+                counts = self.failure_counts[mask]
+                counts[0] += 1
+                counts[1] += int(result.poses is not None)
+                counts[2] += int(mask not in seen_masks)
+                seen_masks.add(mask)
             self._add_seed(result, scene_id, encoded, decoded, delta_std)
 
     def record(self, result, scene_id, encoded, decoded, delta_std):
@@ -217,13 +246,20 @@ class RepairRows:
 
     def _add_seed(self, result, scene_id, encoded, decoded, delta_std):
         self.seed_candidates += int(result.seed_index is not None)
-        self.generated += result.tried
+        self.generated += getattr(result, "grid_size", result.tried)
+        self.evaluated += result.tried
+        # A dynamic seed may stop partway through the supplemental bank.
+        if getattr(result, "full_fallback", False):
+            self.exhaustive_fallbacks += int(result.tried == getattr(result, "grid_size", result.tried))
         if result.poses is None:
             return
         slot = result.seed_index
         target, mask = make_repair_target(encoded[slot], decoded[slot], decoded.new_tensor(result.poses), delta_std)
         self.scene_ids.append(scene_id)
         self.slots.append(slot)
+        if getattr(result, "expert_pdms", None) is not None:
+            self.quality.append((result.pdms, result.expert_pdms, result.tracking_error_05s_m,
+                                 result.tracking_error_1s_m))
         self.targets.append(target.cpu())
         self.masks.append(mask.cpu())
         self.mean_distance_sum += result.mean_center_distance
@@ -248,6 +284,7 @@ def collect(agent, old, scorer, index, tokens, args, device):
     qualified_batches = []
     for start in range(0, len(tokens), args.rollout_batch_size):
         batch = tokens[start:start + args.rollout_batch_size]
+        rollout_start = time.perf_counter()
         scene, ego = scene_inputs(agent, index, batch, device)
         encoded = old.sample_encoded(scene, ego)
         trajectories = old.decode_candidates(encoded, ego)
@@ -257,8 +294,12 @@ def collect(agent, old, scorer, index, tokens, args, device):
             if repairs is None:
                 scores, poses, expert_scores, qualified = scorer.score_scheme_b_batch(index, batch, trajectories.cpu())
             else:
+                cpu_poses = trajectories.cpu()
+                score_start = time.perf_counter()
+                repairs.rollout_seconds += score_start - rollout_start
                 scores, poses, expert_scores, qualified, results, *events = scorer.score_scheme_b_batch(
-                    index, batch, trajectories.cpu(), road_repair=True, **repair_options)
+                    index, batch, cpu_poses, road_repair=True, **repair_options)
+                repairs.scoring_repair_seconds += time.perf_counter() - score_start
                 if events:
                     repairs.failure_windows.extend(events[0])
                 for i, result in enumerate(results):
@@ -328,14 +369,28 @@ def make_checkpoint(base_checkpoint, generator, round_id, epoch, metadata):
             "epoch": epoch, "global_step": round_id, "nft": {**metadata, "round": round_id}}
 
 
-def save_checkpoint(path, checkpoint):
-    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=path.name + ".", delete=False) as tmp:
-        temporary = Path(tmp.name)
+@contextmanager
+def atomic_output(path):
+    handle = tempfile.NamedTemporaryFile(dir=path.parent, prefix=path.name + ".", delete=False)
+    temporary = Path(handle.name)
     try:
-        torch.save(checkpoint, temporary)
+        with handle:
+            yield handle
+            handle.flush()
+            os.fsync(handle.fileno())
         os.replace(temporary, path)
+        directory = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
     finally:
         temporary.unlink(missing_ok=True)
+
+
+def save_checkpoint(path, checkpoint):
+    with atomic_output(path) as handle:
+        torch.save(checkpoint, handle)
 
 
 def update_from_rows(args, policy, current, old, rows, world, device, optimizer, total):
@@ -427,6 +482,18 @@ def round_positive_shares(scene_info):
     return groups, type_weights * (scene_units / weight_sum.clamp_min(1))[:, None]
 
 
+def repair_discount_factors(repairs):
+    """Return one retained fraction and two raw tracking errors per accepted repair."""
+    values = torch.tensor(repairs.quality, dtype=torch.float64).reshape(-1, 4)
+    if len(values) != len(repairs.scene_ids) or not torch.isfinite(values).all():
+        raise ValueError("Every accepted repair needs finite repair/expert PDMS and both tracking errors")
+    pdms, expert_pdms = values[:, :2].unbind(1)
+    if ((values[:, :2] < 0) | (values[:, :2] > 1)).any() or (values[:, 2:] < 0).any():
+        raise ValueError("Expected PDMS in [0, 1] and nonnegative absolute tracking errors")
+    gap_points = 100 * (expert_pdms - pdms).clamp_min(0.)
+    return (1. - gap_points / 10.).clamp_min(.1), values[:, 2:]
+
+
 def optimize_scheme_b(args, agent, policy, current, old, scorer, index, tokens, rank, world, device, optimizer):
     local_tokens = tokens[rank::world]
     global_scenes = len(tokens)
@@ -449,21 +516,33 @@ def optimize_scheme_b(args, agent, policy, current, old, scorer, index, tokens, 
     event_windows = getattr(args, "negative_event_windows", False)
     if event_windows:
         event_stats = torch.zeros(4, dtype=torch.float64, device=device)
-    repair_stats = torch.zeros(14, dtype=torch.float64, device=device) if with_repair else None
+    repair_stats = torch.zeros(20, dtype=torch.float64, device=device) if with_repair else None
+    quality_stats = [0., 0., 0., 0.]
     if all_scenes:
         # Strided rollouts give each rank exclusive ownership of its global scene rows.
-        info = torch.zeros((global_scenes, 4), device=device, dtype=torch.float64)
+        # Column 4 holds the mean relinquished fraction of that scene's equal-weight repair rows.
+        info = torch.zeros((global_scenes, 5), device=device, dtype=torch.float64)
         if local_tokens:
             local_info = info[rank::world]
             local_info[expert_ids.to(device), 0] = 1
             local_info[:, 1] = qualified.any(1).to(device)
-            accepted_ids = torch.tensor(repair_batch[0].scene_ids, dtype=torch.long).unique()
-            local_info[accepted_ids.to(device), 2] = 1
+            accepted_ids = torch.tensor(repair_batch[0].scene_ids, dtype=torch.long)
+            counts = torch.bincount(accepted_ids, minlength=len(local_tokens))
+            retention, errors = repair_discount_factors(repair_batch[0])
+            forfeited = torch.bincount(accepted_ids, weights=1. - retention, minlength=len(local_tokens))
+            local_info[:, 2] = (counts > 0).to(device)
             local_info[:, 3] = safe.sum(1).to(device)
+            local_info[:, 4] = (forfeited / counts.clamp_min(1)).to(device)
+            quality_stats = [*errors.sum(0).tolist(), (retention < 1.).sum().item(),
+                             (retention == .1).sum().item()]
         if world > 1:
             dist.all_reduce(info)
         info = info.cpu()
         groups, positive_units = round_positive_shares(info)
+        base_repair_units = positive_units[:, 2].clone()
+        transferred = base_repair_units * info[:, 4]
+        positive_units[:, 0] += transferred
+        positive_units[:, 2] -= transferred
         expert_units, old_units, repair_units = positive_units.unbind(1)
     if local_tokens:
         expert_safe = torch.zeros(len(local_tokens), dtype=torch.bool)
@@ -528,7 +607,10 @@ def optimize_scheme_b(args, agent, policy, current, old, scorer, index, tokens, 
                     negative_rows = torch.searchsorted(scene_ids * k + slots, repair_ids * k + repair_slots)
                     masks[negative_rows] = local_masks
                 repairs_per_scene = torch.bincount(repair_ids, minlength=len(local_tokens))
-                repair_mass = k * repair_share[repair_ids] / repairs_per_scene[repair_ids]
+                base_share = base_repair_units[rank::world] if all_scenes else repair_share
+                repair_mass = k * base_share[repair_ids] / repairs_per_scene[repair_ids]
+                if all_scenes:
+                    repair_mass *= retention
                 multipliers = torch.cat((multipliers, repair_mass))
                 weights = torch.cat((weights, torch.ones_like(repair_mass)))
                 rows = (scene, ego, torch.cat((terminals, repaired)), torch.cat((row_scene_ids, repair_ids)),
@@ -538,6 +620,7 @@ def optimize_scheme_b(args, agent, policy, current, old, scorer, index, tokens, 
                 len(repairs.scene_ids), repair_share.double().sum().item() * k, repairs.mean_distance_sum,
                 repairs.terminal_distance_sum, repairs.progress_delta_sum, repairs.comparable_seeds,
                 repairs.center_delta_sum, repairs.end_delta_sum, len(repair_ids.unique()), repairs.seed_candidates,
+                repairs.evaluated, repairs.exhaustive_fallbacks, *quality_stats,
             ], dtype=torch.float64, device=device)
         has_old = qualified.any(1)
         expert_only = expert_safe & ~has_old
@@ -565,10 +648,12 @@ def optimize_scheme_b(args, agent, policy, current, old, scorer, index, tokens, 
         if world > 1:
             dist.all_reduce(repair_stats)
         (eligible, seeds, generated, four, accepted, mass, mean_d, end_d, delta,
-         comparable, center_delta, end_delta, accepted_scenes, seed_candidates) = repair_stats.tolist()
+         comparable, center_delta, end_delta, accepted_scenes, seed_candidates, evaluated, fallbacks,
+         error_05_sum, error_1_sum, discounted_count, floor_count) = repair_stats.tolist()
         repair_metrics = {
             "repair_all_unsafe_safe_expert_scenes": int(eligible), "repair_dac_seed_scenes": int(seeds),
-            "repair_generated_candidates": int(generated), "repair_4s_pass_scenes": int(four),
+            "repair_generated_candidates": int(generated), "repair_evaluated_candidates": int(evaluated),
+            "repair_full_fallback_seeds": int(fallbacks), "repair_4s_pass_scenes": int(four),
             "repair_accepted_candidates": int(accepted), "repair_accepted_scenes": int(accepted_scenes),
             "repair_dac_seed_candidates": int(seed_candidates), "repair_positive_loss_fraction": mass / total,
             "repair_last_second_mean_center_distance_m": mean_d / accepted if accepted else None,
@@ -578,10 +663,34 @@ def optimize_scheme_b(args, agent, policy, current, old, scorer, index, tokens, 
             "repair_last_second_center_delta_m": center_delta / comparable if comparable else None,
             "repair_endpoint_center_delta_m": end_delta / comparable if comparable else None,
         }
+        if getattr(args, "event_repair_search", False):
+            local_repairs = repair_batch[0] if local_tokens else RepairRows()
+            counts = torch.tensor(local_repairs.failure_counts, device=device, dtype=torch.long)
+            times = torch.tensor([local_repairs.rollout_seconds, local_repairs.scoring_repair_seconds],
+                                 device=device, dtype=torch.float64)
+            if world > 1:
+                dist.all_reduce(counts)
+                dist.all_reduce(times, op=dist.ReduceOp.MAX)
+            types = ("nc", "dac", "nc_dac", "ttc", "nc_ttc", "dac_ttc", "nc_dac_ttc")
+            failure_counts = {name: dict(zip(("seeds", "accepted", "scenes"), row))
+                              for name, row in zip(types, counts.tolist()[1:])}
+            repair_metrics.update(repair_seed_candidates=int(seed_candidates), repair_seed_scenes=int(seeds),
+                                  repair_by_failure=failure_counts,
+                                  repair_dac_seed_candidates=failure_counts["dac"]["seeds"],
+                                  repair_dac_seed_scenes=failure_counts["dac"]["scenes"],
+                                  rollout_input_and_sampling_max_rank_s=times[0].item(),
+                                  rollout_scoring_and_repair_max_rank_s=times[1].item())
         if not all_scenes:
             repair_metrics["repair_5s_pass_scenes"] = int(accepted_scenes)
             repair_metrics["repair_comparable_center_scenes"] = int(comparable)
         if all_scenes:
+            repair_metrics.update(
+                repair_positive_loss_fraction_before_discount=base_repair_units.sum().item() / global_scenes,
+                repair_transfer_to_expert_loss_fraction=transferred.sum().item() / global_scenes,
+                repair_discounted_candidates=int(discounted_count), repair_discount_floor_candidates=int(floor_count),
+                repair_tracking_error_05s_mean_m=error_05_sum / accepted if accepted else None,
+                repair_tracking_error_1s_mean_m=error_1_sum / accepted if accepted else None,
+            )
             group_metrics = {}
             positive_total = positive_units.sum().item() / global_scenes
             for index_in_groups, label in enumerate(POSITIVE_SCENE_WEIGHTS):
@@ -595,6 +704,7 @@ def optimize_scheme_b(args, agent, policy, current, old, scorer, index, tokens, 
                     "accepted_scenes": int(info[selected, 2].sum()), "unsafe_candidates": negatives,
                     "expert_loss_fraction": expert, "old_positive_loss_fraction": old_share,
                     "repair_positive_loss_fraction": repaired, "positive_loss_fraction": positive,
+                    "repair_transfer_to_expert_loss_fraction": transferred[selected].sum().item() / global_scenes,
                     "fraction_of_positive_weight": positive / positive_total if positive_total else 0.,
                     "unsafe_loss_fraction": negative, "total_loss_fraction": positive + negative,
                 }
@@ -700,7 +810,68 @@ def optimize_round(args, agent, policy, current, old, scorer, index, tokens, ran
             **metrics}
 
 
+@contextmanager
+def rank_zero_io(rank, world):
+    """Make filesystem failures on the writer visible to every rank before continuing."""
+    failure = [None]
+    try:
+        yield rank == 0
+    except Exception as exc:
+        if world == 1:
+            raise
+        failure[0] = f"{type(exc).__name__}: {exc}"
+    if world > 1:
+        dist.broadcast_object_list(failure, src=0)
+    if failure[0] is not None:
+        raise RuntimeError(f"Training output operation failed: {failure[0]}")
+
+
+def lock_run_directory(output, resume, cleanup):
+    import fcntl
+
+    if not resume:
+        output.mkdir(parents=True, exist_ok=False)
+    fd = os.open(output, os.O_RDONLY)
+    cleanup.callback(os.close, fd)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError as exc:
+        raise RuntimeError(f"Another trainer is writing to {output}") from exc
+
+
+def prepare_resume_history(output, completed, continue_training):
+    for checkpoint in output.glob("round_*.ckpt"):
+        suffix = checkpoint.stem.removeprefix("round_")
+        if suffix.isdigit() and int(suffix) > completed:
+            raise ValueError(f"A later checkpoint already exists in this run: {checkpoint}")
+
+    journal = output / "rounds.jsonl"
+    data = journal.read_bytes()
+    end = 0
+    for expected_id in range(1, completed + 1):
+        newline = data.find(b"\n", end)
+        if newline < 0 or json.loads(data[end:newline]).get("round") != expected_id:
+            raise ValueError(f"{journal} is missing the committed record for round {expected_id}")
+        end = newline + 1
+    if end < len(data) and continue_training:
+        # Lines after the checkpoint can also be incomplete after an interrupted append.
+        # Preserve the previous journal before replaying its uncheckpointed rounds.
+        with tempfile.NamedTemporaryFile(dir=output, prefix="rounds.interrupted.", suffix=".jsonl",
+                                         delete=False) as backup:
+            backup.write(data)
+            backup.flush()
+            os.fsync(backup.fileno())
+        with atomic_output(journal) as handle:
+            handle.write(data[:end])
+        print(f"Archived uncheckpointed round history in {backup.name}", flush=True)
+
+
 def train(args):
+    with ExitStack() as cleanup:
+        _train(args, cleanup)
+
+
+def _train(args, cleanup):
     rank = int(os.environ.get("RANK", 0))
     world = int(os.environ.get("WORLD_SIZE", 1))
     local_rank = int(os.environ.get("LOCAL_RANK", 0))
@@ -710,6 +881,8 @@ def train(args):
     if world > 1:
         dist.init_process_group("nccl" if device.type == "cuda" else "gloo", timeout=timedelta(minutes=60))
     torch.manual_seed(args.seed)
+    random.seed(args.seed + rank)
+    np.random.seed((args.seed + rank) % 2**32)
     index = load_train_index(args.data_root, args.metric_cache)
     pool = sorted(index)
     if not pool:
@@ -723,6 +896,11 @@ def train(args):
     rounds_per_epoch = math.ceil(len(pool) / args.scenes_per_round)
     total_rounds = args.rounds if args.epochs is None else args.epochs * rounds_per_epoch
     output = args.output_dir.resolve()
+    resume = getattr(args, "resume_from", None)
+    if resume is not None:
+        resume = resume.resolve()
+        if resume.parent != output:
+            raise ValueError("--output-dir must be the run directory containing --resume-from")
     metadata = {key: str(v.resolve()) if isinstance(v, Path) else v for key, v in vars(args).items()}
     metadata.update(rounds=total_rounds, rounds_per_epoch=rounds_per_epoch, world_size=world,
                     training_scenes=len(pool), train_token_sha256=digest, inference_steps=8,
@@ -751,8 +929,22 @@ def train(args):
                                 positive_round_share=.40, positive_scene_weights=POSITIVE_SCENE_WEIGHTS,
                                 positive_type_weights=POSITIVE_TYPE_WEIGHTS,
                                 positive_allocation="eligible scene coefficient, weighted available types, "
-                                                    "equal trajectories per type",
+                                                    "equal base mass per trajectory of each type",
+                                repair_weight_discount="continuous max(0.1, 1 - 10 * max(0, expert_PDMS - repair_PDMS)); "
+                                                       "PDMS on [0,1], transfer withheld mass to the same expert, r=1",
+                                repair_tracking_error="absolute rear-axle error along planned waypoint normal at "
+                                                      "0.5s and 1s, mean over accepted repair candidates in metres",
                                 positive_fallback="exclude scenes without positives; empty round pools carry zero weight")
+                if getattr(args, "fast_repair_search", False):
+                    metadata["repair_selection"] = "best 4s-valid repair among 64 diverse + 64 nearby; exhaust on first-stage miss"
+                if getattr(args, "event_repair_search", False):
+                    metadata.update(repair_scope="all unsafe candidates with safe expert and eligible route",
+                                    repair_family="DAC-only fast road repair; NC/TTC lateral, retiming and combined",
+                                    repair_selection="failure-conditioned shortlist with fallback on unresolved seeds",
+                                    dynamic_progress="4s >= max(1.0m, 0.8 * expert route progress); "
+                                                     "if expert 3-4s >= 0.5m then require repair 3-4s >= 0.5m",
+                                    dac_progress="4s >= seed route progress - 0.20m",
+                                    rollout_references="batched native-equivalent interpolation")
                 if getattr(args, "negative_event_windows", False):
                     metadata.update(repair_negative_mask="first-failure windows for every unsafe seed, paired or unpaired",
                                     negative_window_seconds=list(NEGATIVE_EVENT_WINDOW_SECONDS), negative_window_merge="union",
@@ -769,13 +961,15 @@ def train(args):
                                         "including at least one with PDMS > 0.90",
                     rare_good_high_share="max(rare_good_loss_share, safe_high_count / K)",
                     expert_trigger="no safe rollout PDMS > 0.90, expert safe, and expert beats every safe rollout")
-    if rank == 0:
-        output.mkdir(parents=True, exist_ok=False)
-        (output / "config.json").write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
-        print(json.dumps(metadata), flush=True)
-    if world > 1:
-        dist.barrier()
-    agent = load_agent(args.agent_config, args.base_checkpoint, device).eval().requires_grad_(False)
+    with rank_zero_io(rank, world) as writer:
+        if writer:
+            lock_run_directory(output, resume is not None, cleanup)
+    checkpoint = load_training_checkpoint(resume, metadata) if resume is not None else None
+    completed = checkpoint["global_step"] if checkpoint is not None else 0
+    if completed > total_rounds:
+        raise ValueError(f"Checkpoint already finished round {completed}; target is {total_rounds}")
+    native_source = resume if resume is not None else args.base_checkpoint
+    agent = load_agent(args.agent_config, native_source, device).eval().requires_grad_(False)
     current = agent._drivor_model.fm_generator.requires_grad_(True)
     if current.inference_steps != 8 or current.num_candidates != args.num_candidates:
         raise ValueError("NFT must use the base FM1 8-step sampling and configured proposal count")
@@ -785,26 +979,54 @@ def train(args):
         policy = DistributedDataParallel(policy, device_ids=[local_rank] if device.type == "cuda" else None,
                                          broadcast_buffers=False)
     optimizer = torch.optim.AdamW(current.parameters(), lr=args.lr, weight_decay=0)
-    scorer = make_reward(args.metric_cache, args.reward_workers)
-    for round_id in range(1, total_rounds + 1):
+    scorer = make_reward(args.metric_cache, args.reward_workers,
+                         fast_repair_search=getattr(args, "fast_repair_search", False),
+                         event_repair_search=getattr(args, "event_repair_search", False))
+    if checkpoint is not None:
+        restore_training_checkpoint(checkpoint, current, old, optimizer, device, rank)
+        del checkpoint
+    with rank_zero_io(rank, world) as writer:
+        if writer:
+            if resume is not None:
+                prepare_resume_history(output, completed, completed < total_rounds)
+            if completed < total_rounds:
+                with atomic_output(output / "config.json") as handle:
+                    handle.write((json.dumps(metadata, indent=2) + "\n").encode("utf-8"))
+                print(json.dumps(metadata), flush=True)
+            if resume is not None:
+                print(f"Restored round {completed} from {resume}; target round {total_rounds}", flush=True)
+
+    for round_id in range(completed + 1, total_rounds + 1):
         epoch, slot = divmod(round_id - 1, rounds_per_epoch)
-        if slot == 0:
+        if round_id == completed + 1 or slot == 0:
             order = list(pool)
             random.Random(f"fm1-nft/scenes/{args.seed}/{epoch}").shuffle(order)
         start = slot * args.scenes_per_round
         tokens = order[start:start + args.scenes_per_round]
         torch.manual_seed(args.seed + 100003 * round_id + rank)
+        round_start = time.monotonic()
         metrics = optimize_round(args, agent, policy, current, old, scorer, index, tokens, rank, world, device, optimizer)
-        if rank == 0:
-            record = {"round": round_id, "epoch": epoch + 1, "scene_offset_start": start,
-                      "scene_offset_end": start + len(tokens), **metrics}
-            if round_id in args.save_rounds or round_id == total_rounds:
-                path = output / f"round_{round_id:03d}.ckpt"
-                save_checkpoint(path, make_checkpoint(args.base_checkpoint, current, round_id, epoch, metadata))
-                print(f"Saved {path}", flush=True)
-            with (output / "rounds.jsonl").open("a", encoding="utf-8") as f:
-                f.write(json.dumps(record, allow_nan=False) + "\n")
-            print(json.dumps(record, allow_nan=False), flush=True)
+        metrics["round_compute_seconds"] = time.monotonic() - round_start
+        save_round = round_id in args.save_rounds or round_id == total_rounds
+        rng_states = gather_rng_states(device) if save_round else None
+        with rank_zero_io(rank, world) as writer:
+            if writer:
+                record = {"round": round_id, "epoch": epoch + 1, "scene_offset_start": start,
+                          "scene_offset_end": start + len(tokens), **metrics}
+                line = json.dumps(record, allow_nan=False)
+                with (output / "rounds.jsonl").open("a", encoding="utf-8") as journal:
+                    journal.write(line + "\n")
+                    if save_round:
+                        journal.flush()
+                        os.fsync(journal.fileno())
+                if save_round:
+                    path = output / f"round_{round_id:03d}.ckpt"
+                    payload = make_checkpoint(native_source, current, round_id, epoch, metadata)
+                    payload["nft_training_state"] = training_state(old, optimizer, rng_states)
+                    save_checkpoint(path, payload)
+                    del payload
+                    print(f"Saved {path}", flush=True)
+                print(line, flush=True)
 
 
 def main():

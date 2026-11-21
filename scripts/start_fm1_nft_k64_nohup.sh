@@ -1,0 +1,94 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+mode="${1:-road_round_event_all_fast}"
+duration="${2:-round100}"
+if (( $# < 2 )) && [[ "$mode" == road_round_event_all_fast ]]; then
+  duration=round250
+fi
+
+usage() {
+  printf 'Usage: bash %s [road_round_event_all_fast|road_round_event_fast|road_round_event|road_round|road_repair|scheme_b|expert_safety25|expert_rare16|expert_rare4|expert_rare|expert|control] [round100|round250|round400|round665|epoch1] [resume_checkpoint]\n' "${BASH_SOURCE[0]}" >&2
+}
+if (( $# > 3 )); then usage; exit 2; fi
+
+checkpoint=
+if (( $# == 3 )); then
+  if [[ ! -f "$3" || ! -s "$3" || ! -r "$3" ]]; then
+    printf 'Cannot read resume checkpoint: %s\n' "$3" >&2; exit 2
+  fi
+  checkpoint="$(realpath -- "$3")"
+fi
+launcher="$(realpath -- "${BASH_SOURCE[0]}")"
+cd "$(dirname "$launcher")/.."
+
+if [[ "$mode" == road_round || "$mode" == road_round_event || "$mode" == road_round_event_fast || "$mode" == road_round_event_all_fast ]]; then
+  experiment="fm1_nft_k64_road_round_4s_pos20_6_1_type1_2_1_xp_pdms_discount"
+  objective=(--training-scheme scheme-b-road-repair-all)
+  if [[ "$mode" != road_round ]]; then
+    experiment+="_neg_event_pre2s"
+    objective+=(--negative-event-windows)
+  fi
+  if [[ "$mode" == road_round_event_fast ]]; then
+    experiment+="_fastsearch"
+    objective+=(--fast-repair-search)
+  elif [[ "$mode" == road_round_event_all_fast ]]; then
+    experiment+="_all_events_fastsearch"
+    objective+=(--event-repair-search)
+  fi
+  experiment+="_anchored2s"
+elif [[ "$mode" == road_repair ]]; then
+  experiment="fm1_nft_k64_scheme_b_road_center_anchored2s"
+  objective=(--training-scheme scheme-b-road-repair)
+elif [[ "$mode" == scheme_b ]]; then
+  experiment="fm1_nft_k64_scheme_b_all"
+  objective=(--training-scheme scheme-b)
+else
+  experiment="fm1_nft_k64_p080_${mode}"
+  expert_loss_weight=0.10
+  rare_good_loss_share=0
+  rare_good_max_safe=16
+  safety_aux_weight=0
+  case "$mode" in
+    expert_safety25) safety_aux_weight=0.25 ;;
+    expert_rare16) rare_good_loss_share=0.10 ;;
+    expert_rare4|expert_rare) rare_good_max_safe=4; rare_good_loss_share=0.10 ;;
+    expert) ;;
+    control) expert_loss_weight=0 ;;
+    *) usage; exit 2 ;;
+  esac
+  objective=(--expert-loss-weight "$expert_loss_weight" --rare-good-loss-share "$rare_good_loss_share"
+             --rare-good-max-safe "$rare_good_max_safe" --safety-aux-weight "$safety_aux_weight")
+fi
+
+next_stage=
+case "$duration" in
+  round100) schedule=(--rounds 100 --save-rounds 100) ;;
+  round250) schedule=(--rounds 250 --save-rounds 100 250); next_stage=round400 ;;
+  round400) schedule=(--rounds 400 --save-rounds 100 250 400); next_stage=epoch1 ;;
+  round665) schedule=(--rounds 665 --save-rounds 100 250 400 665) ;;
+  epoch1)   schedule=(--epochs 1 --save-rounds 100 250 400 665) ;;
+  *) printf 'Unknown duration %s\n' "$duration" >&2; usage; exit 2 ;;
+esac
+
+mkdir -p exp/logs
+stamp="$(date +%Y%m%d_%H%M%S)_$$"
+if [[ -n "$checkpoint" ]]; then
+  out="$(dirname "$checkpoint")"
+  schedule+=(--resume-from "$checkpoint")
+  log="$PWD/exp/logs/$(basename "$out")_to_${duration}_$stamp.log"
+else
+  run_id="${experiment}_${duration}_$stamp"
+  out="$PWD/exp/ke/$run_id"
+  log="$PWD/exp/logs/$run_id.log"
+fi
+
+nohup env GPU_IDS=0,1,2,3 OUTPUT_DIR="$out" \
+  bash scripts/nav1_train_fm_nft.sh "${schedule[@]}" "${objective[@]}" \
+  > "$log" 2>&1 < /dev/null &
+
+printf 'PID=%s  日志=%s  权重目录=%s\n' "$!" "$log" "$out"
+if [[ -n "$next_stage" ]]; then
+  printf '该阶段完成后可执行\nbash %q %q %q %q\n' "$launcher" \
+    "$mode" "$next_stage" "$out/round_${duration#round}.ckpt"
+fi

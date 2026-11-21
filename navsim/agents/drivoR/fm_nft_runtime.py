@@ -200,11 +200,13 @@ def first_failure_windows(scorer, pose_sampling, nc, dac, ttc):
 class FM1PDMReward:
     """Simulate all proposals once per scene, then compute independent K=1 PDM scores."""
 
-    def __init__(self, metric_cache, num_workers):
+    def __init__(self, metric_cache, num_workers, *, fast_repair_search=False, event_repair_search=False):
         self.cache = MetricCacheLoader(Path(metric_cache))
         self.config = OmegaConf.load(_CONFIG / "pdm_scoring/default_scoring_parameters.yaml")
         self.pose_sampling = TrajectorySampling(num_poses=8, interval_length=0.5)
         self.num_workers = num_workers
+        self.fast_repair_search = fast_repair_search
+        self.event_repair_search = event_repair_search
 
     def _score_scene(self, token, poses, scheme_b_route=None, *, repair_all_scenes=False, failure_windows=False):
         cache = self.cache.get_from_token(token)
@@ -215,11 +217,19 @@ class FM1PDMReward:
         ego = cache.ego_state
         sampling = simulator.proposal_sampling
 
-        states = [get_trajectory_as_array(cache.trajectory, sampling, ego.time_point)]
-        for pose in poses:
-            trajectory = transform_trajectory(Trajectory(pose, self.pose_sampling), ego)
-            states.append(get_trajectory_as_array(trajectory, sampling, ego.time_point))
-        simulated = simulator.simulate_proposals(np.stack(states), ego)
+        reference = get_trajectory_as_array(cache.trajectory, sampling, ego.time_point)
+        if self.event_repair_search:
+            from navsim.agents.drivoR.fm_nft_repair import batch_proposal_references
+
+            plans = batch_proposal_references(poses, ego, self.pose_sampling, sampling)
+            states = np.concatenate((reference[None], plans))
+        else:
+            states = [reference]
+            for pose in poses:
+                trajectory = transform_trajectory(Trajectory(pose, self.pose_sampling), ego)
+                states.append(get_trajectory_as_array(trajectory, sampling, ego.time_point))
+            states = np.stack(states)
+        simulated = simulator.simulate_proposals(states, ego)
         scorer.score_proposals(simulated, cache.observation, cache.centerline, cache.route_lane_ids,
                                cache.drivable_area_map)
 
@@ -260,9 +270,16 @@ class FM1PDMReward:
             # Repair scoring reuses this scorer and overwrites its per-proposal event frames.
             if failure_windows:
                 events = first_failure_windows(scorer, self.pose_sampling, nc[:-1], dac[:-1], ttc[:-1])
-            repair = find_road_repair(cache, map_name, maps_root, poses, simulated, metrics,
-                                      scorer._progress_raw.copy(), simulator, scorer, self.pose_sampling,
-                                      repair_all_scenes=repair_all_scenes)
+            original_progress = scorer._progress_raw.copy()
+            if self.event_repair_search and repair_all_scenes:
+                from navsim.agents.drivoR.fm_nft_event_repair import find_event_repairs
+
+                repair = find_event_repairs(cache, map_name, maps_root, poses, simulated, metrics,
+                                            original_progress, simulator, scorer, self.pose_sampling)
+            else:
+                repair = find_road_repair(cache, map_name, maps_root, poses, simulated, metrics,
+                                          original_progress, simulator, scorer, self.pose_sampling,
+                                          repair_all_scenes=repair_all_scenes, fast_search=self.fast_repair_search)
             if failure_windows:
                 return metrics, eligible, repair, events
             return metrics, eligible, repair
@@ -324,6 +341,7 @@ class FM1PDMReward:
         return ordinary
 
 
-def make_reward(metric_cache, reward_workers=0):
-    return FM1PDMReward(metric_cache, reward_workers)
+def make_reward(metric_cache, reward_workers=0, *, fast_repair_search=False, event_repair_search=False):
+    return FM1PDMReward(metric_cache, reward_workers, fast_repair_search=fast_repair_search,
+                        event_repair_search=event_repair_search)
 
