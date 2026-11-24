@@ -60,71 +60,82 @@ class TimestepEmbedder(nn.Module):
         return t_emb
 
 
+def modulate_per_token(x, shift, scale):
+    return x * (1 + scale) + shift
+
+
 class DiTBlock(nn.Module):
     """
-    A DiT block with adaptive layer norm zero (adaLN-Zero) conditioning for ego and Cross-Attention.
+    Mode-isolated DiT block for flattened trajectory tokens:
+    each trajectory token is conditioned on its own per-token embedding (time + ego + goal)
+    and attends to shared visual scene memory via adaLN residual Cross-Attention,
+    without cross-candidate Self-Attention (eliminating multi-query noise averaging/collapse).
     """
 
     def __init__(self, dim=192, heads=6, dropout=0.1, mlp_ratio=4.0):
         super().__init__()
-        self.norm1 = nn.LayerNorm(dim)
-        self.attn = nn.MultiheadAttention(dim, heads, dropout, batch_first=True)
-        self.norm2 = nn.LayerNorm(dim)
         mlp_hidden_dim = int(dim * mlp_ratio)
-
+        self.norm1 = nn.LayerNorm(dim)
         self.mlp1 = nn.Sequential(
             nn.Linear(dim, mlp_hidden_dim),
             nn.GELU(approximate="tanh"),
             nn.Linear(mlp_hidden_dim, dim),
         )
         self.adaLN_modulation = nn.Sequential(
-            nn.SiLU(), nn.Linear(dim, 6 * dim, bias=True)
+            nn.SiLU(), nn.Linear(dim, 9 * dim, bias=True)
         )
         self.norm3 = nn.LayerNorm(dim)
         self.cross_attn = nn.MultiheadAttention(dim, heads, dropout, batch_first=True)
         self.norm4 = nn.LayerNorm(dim)
-
         self.mlp2 = nn.Sequential(
             nn.Linear(dim, mlp_hidden_dim),
             nn.GELU(approximate="tanh"),
             nn.Linear(mlp_hidden_dim, dim),
         )
 
-    def forward(self, x, cross_c, t, key_padding_mask):
-        # x: (B, P, D) - input sequence
-        # cross_c: (B, N, D) - cross attention conditioning
-        # t: (B, D) - timestep embedding
+    def forward(self, x, cross_c, token_cond, key_padding_mask):
+        # x: (B, K, D) - K isolated flattened trajectory tokens (K=1 in FM training/NFT, K=64 in rollout)
+        # cross_c: (B, N, D) - shared visual scene memory
+        # token_cond: (B, K, D) - per-token conditioning (timestep + ego + goal)
         # key_padding_mask: (B, N) - mask for cross attention
 
         mask = ~key_padding_mask.unsqueeze(-1)
         valid_counts = mask.sum(dim=1).clamp(min=1)
         mean_valid = (cross_c * mask).sum(dim=1) / valid_counts  # (B, D)
-        t_final = t + mean_valid  # Add mean of valid cross_c to timestep embedding
+        c_final = token_cond + mean_valid[:, None, :]  # (B, K, D)
 
-        shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = (
-            self.adaLN_modulation(t_final).chunk(6, dim=1)
-        )
+        (
+            shift_mlp1,
+            scale_mlp1,
+            gate_mlp1,
+            shift_ca,
+            scale_ca,
+            gate_ca,
+            shift_mlp2,
+            scale_mlp2,
+            gate_mlp2,
+        ) = self.adaLN_modulation(c_final).chunk(9, dim=-1)
 
-        modulated_x = modulate(self.norm1(x), shift_msa, scale_msa)
+        modulated_x = modulate_per_token(self.norm1(x), shift_mlp1, scale_mlp1)
+        x = x + gate_mlp1 * self.mlp1(modulated_x)
+
+        modulated_x = modulate_per_token(self.norm3(x), shift_ca, scale_ca)
         x = (
             x
-            + gate_msa.unsqueeze(1)
-            * self.attn(modulated_x, modulated_x, modulated_x)[0]
+            + gate_ca
+            * self.cross_attn(
+                modulated_x, cross_c, cross_c, key_padding_mask=key_padding_mask
+            )[0]
         )
 
-        modulated_x = modulate(self.norm2(x), shift_mlp, scale_mlp)
-        x = x + gate_mlp.unsqueeze(1) * self.mlp1(modulated_x)
-
-        x = self.cross_attn(
-            self.norm3(x), cross_c, cross_c, key_padding_mask=key_padding_mask
-        )[0]
-        x = x + self.mlp2(self.norm4(x))
+        modulated_x = modulate_per_token(self.norm4(x), shift_mlp2, scale_mlp2)
+        x = x + gate_mlp2 * self.mlp2(modulated_x)
         return x
 
 
 class FinalLayer(nn.Module):
     """
-    The final layer of DiT.
+    The final layer of DiT with per-token adaLN modulation.
     """
 
     def __init__(self, hidden_size, output_size):
@@ -141,9 +152,9 @@ class FinalLayer(nn.Module):
             nn.SiLU(), nn.Linear(hidden_size, 2 * hidden_size, bias=True)
         )
 
-    def forward(self, x, t):
-        shift, scale = self.adaLN_modulation(t).chunk(2, dim=1)
-        x = modulate(self.norm_final(x), shift, scale)
+    def forward(self, x, token_cond):
+        shift, scale = self.adaLN_modulation(token_cond).chunk(2, dim=-1)
+        x = modulate_per_token(self.norm_final(x), shift, scale)
         x = self.proj(x)
         return x
 
@@ -152,8 +163,7 @@ class DiT(nn.Module):
     def __init__(
         self,
         n_blocks,
-        action_dim,
-        pred_horizon,
+        input_dim,
         hidden_dim=256,
         heads=8,
         dropout=0.1,
@@ -161,23 +171,19 @@ class DiT(nn.Module):
     ):
         super().__init__()
         self.preproj = nn.Sequential(
-            nn.Linear(action_dim, 2 * hidden_dim),
+            nn.Linear(input_dim, 2 * hidden_dim),
             nn.GELU(),
             nn.Linear(2 * hidden_dim, hidden_dim),
         )
-        self.pos_emb = nn.Parameter(torch.randn(1, pred_horizon, hidden_dim))
         self.t_embedder = TimestepEmbedder(hidden_dim)
         self.blocks = nn.ModuleList(
             [DiTBlock(hidden_dim, heads, dropout, mlp_ratio) for i in range(n_blocks)]
         )
-        self.final_layer = FinalLayer(hidden_dim, action_dim)
+        self.final_layer = FinalLayer(hidden_dim, input_dim)
 
-        total = sum(p.numel() for p in self.parameters())
-        # print(f"Number of dit parameters: {total:e}")
         self.initialize_weights()
 
     def initialize_weights(self):
-        # Initialize transformer layers:
         def _basic_init(m):
             if isinstance(m, nn.Linear):
                 torch.nn.init.xavier_uniform_(m.weight)
@@ -194,36 +200,42 @@ class DiT(nn.Module):
         # Initialize timestep embedding MLP:
         nn.init.normal_(self.t_embedder.mlp[0].weight, std=0.02)
         nn.init.normal_(self.t_embedder.mlp[2].weight, std=0.02)
-        nn.init.normal_(self.pos_emb, mean=0.0, std=0.02)
 
-    def forward(self, sample, timestep, global_cond, navigation):
+    def forward(self, sample, timestep, global_cond, ego_cond, goal_cond):
         """
-        Forward pass of DiT.
-        x: (B, P, action_dim)   -> Actions
-        t: (B,)
-        global_cond: {"encoding": (B, N, D), "mask": (B, N)} -> visual memory
-        navigation: (B, D) -> driving-command embedding added to every input token
+        Forward pass of goal-conditioned mode-isolated flattened DiT.
+        sample: (B, K, input_dim) -> K flattened noisy trajectories per scene (any K >= 1)
+        timestep: (B,) or (B, K)
+        global_cond: {"encoding": (B, N, D), "mask": (B, N)} -> shared visual memory
+        ego_cond: (B, D) -> ego kinematics + driving command embedding
+        goal_cond: (B, K, D) -> per-candidate 4s goal pose embedding
         """
-        B, P, _ = sample.shape
+        B, K, _ = sample.shape
+        if goal_cond.shape[:2] != (B, K):
+            raise ValueError(
+                f"Expected goal_cond shape ({B}, {K}, D), received {tuple(goal_cond.shape)}"
+            )
 
-        x = self.preproj(sample)  # (B, P, D)
-        # Navigation is input conditioning, not a cross-attention memory token.
-        x = x + self.pos_emb[:, :P, :] + navigation[:, None, :]  # (B, P, D)
+        x = self.preproj(sample) + ego_cond[:, None, :] + goal_cond  # (B, K, D)
 
         timesteps = timestep
         if not torch.is_tensor(timesteps):
-            # TODO: this requires sync between CPU and GPU. So try to pass timesteps as tensors if you can
             timesteps = torch.tensor(
                 [timesteps], dtype=torch.long, device=sample.device
             )
-        elif torch.is_tensor(timesteps) and len(timesteps.shape) == 0:
+        elif torch.is_tensor(timesteps) and timesteps.ndim == 0:
             timesteps = timesteps[None].to(sample.device)
-        # broadcast to batch dimension in a way that's compatible with ONNX/Core ML
-        timesteps = timesteps.expand(sample.shape[0]).view(B)
-        time_emb = self.t_embedder(timesteps)  # (B, D)
+        if timesteps.ndim == 1:
+            time_emb = self.t_embedder(timesteps.expand(B).reshape(B))[:, None, :]
+        elif timesteps.ndim == 2:
+            time_emb = self.t_embedder(timesteps.expand(B, K).reshape(B * K)).reshape(B, K, -1)
+        else:
+            raise ValueError(f"Unexpected timestep shape {tuple(timesteps.shape)}")
+
+        token_cond = time_emb + ego_cond[:, None, :] + goal_cond  # (B, K, D)
 
         for block in self.blocks:
-            x = block(x, global_cond["encoding"], time_emb, global_cond["mask"])
+            x = block(x, global_cond["encoding"], token_cond, global_cond["mask"])
 
-        x = self.final_layer(x, time_emb)
+        x = self.final_layer(x, token_cond)
         return x

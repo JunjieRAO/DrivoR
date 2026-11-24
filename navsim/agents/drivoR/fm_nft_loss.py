@@ -85,8 +85,26 @@ def nft_loss(current_gen, old_gen, scene_features, ego_status, terminal, weights
     r = weights.detach().to(target)
     state, sigma = current_gen.training_input(target)
     with torch.no_grad():
-        anchor = old_gen.predict_data(state, sigma, *old_gen.conditioning_inputs(context, ego)).float()
-    prediction = current_gen.predict_data(state, sigma, *current_gen.conditioning_inputs(context, ego)).float()
+        old_cond = old_gen.conditioning_inputs(context, ego)
+        goal_indices = old_gen.match_goal_indices(target, old_cond[2], old_cond[3]) if hasattr(old_gen, "match_goal_indices") else None
+        if goal_indices is not None:
+            anchor = old_gen.predict_data(state, sigma, *old_cond, goal_indices=goal_indices).float()
+        else:
+            anchor = old_gen.predict_data(state, sigma, *old_cond).float()
+    cur_cond = current_gen.conditioning_inputs(context, ego)
+    if goal_indices is not None:
+        prediction = current_gen.predict_data(state, sigma, *cur_cond, goal_indices=goal_indices).float()
+    else:
+        prediction = current_gen.predict_data(state, sigma, *cur_cond).float()
+    if anchor.ndim == 4:
+        err = (anchor - target[:, None]).square()
+        if component_weights is not None:
+            slots = (err * component_weights[:, None]).sum(dim=(-2, -1)).argmin(dim=1)
+        else:
+            slots = err.mean(dim=(-2, -1)).argmin(dim=1)
+        row_ids = torch.arange(count, device=target.device)
+        anchor = anchor[row_ids, slots]
+        prediction = prediction[row_ids, slots]
     delta = prediction - anchor
     positive = _normalized_mse(anchor + beta * delta, target, component_weights)
     negative = _normalized_mse(anchor - beta * delta, target, component_weights)

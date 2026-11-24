@@ -16,7 +16,7 @@ export OPENBLAS_NUM_THREADS="${OPENBLAS_NUM_THREADS:-1}"
 export HF_HUB_OFFLINE="${HF_HUB_OFFLINE:-1}"
 
 IFS=',' read -r -a devices <<< "$CUDA_VISIBLE_DEVICES"
-source_run="${FM1_SOURCE_RUN:-$NAVSIM_EXP_ROOT/ke/training_drivoR_FM1_Nav1_25epochs/11.04_16.31}"
+source_run="${FM_SOURCE_RUN:-${FM1_SOURCE_RUN:-$NAVSIM_EXP_ROOT/ke/training_drivoR_FM1_Nav1_25epochs/11.04_16.31}}"
 checkpoint="${BASE_CHECKPOINT:-$source_run/lightning_logs/version_0/checkpoints/last.ckpt}"
 config="${AGENT_CONFIG:-$source_run/code/hydra/config.yaml}"
 metric_cache="${METRIC_CACHE:-$OPENSCENE_DATA_ROOT/metric_cache/metric_cache_navtrain}"

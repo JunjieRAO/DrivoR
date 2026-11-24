@@ -40,12 +40,16 @@ class DrivoRFMLoss(DrivoRLoss):
         )
         top = pred["pdm_score"].detach().argmax(dim=1)
         selected_score = final_scores.gather(1, top[:, None]).mean()
+        fm_cfg = config.fm
+        goal_loss_weight = float(fm_cfg.get("goal_loss_weight", 1.0)) if hasattr(fm_cfg, "get") else float(getattr(fm_cfg, "goal_loss_weight", 1.0))
+        goal_loss = pred.get("fm_goal_loss", pred["fm_loss"].new_zeros(()))
         loss = self.final_score_weight * score_loss
-        loss = loss + pred["fm_loss"] + config.fm.traj_loss_weight * pred["fm_trajectory_loss"]
+        loss = loss + pred["fm_loss"] + fm_cfg.traj_loss_weight * pred["fm_trajectory_loss"] + goal_loss_weight * goal_loss
         result = {
             "loss": loss,
             "fm_loss": pred["fm_loss"],
             "trajectory_loss": pred["fm_trajectory_loss"],
+            "goal_loss": goal_loss,
             "final_score_loss": score_loss,
             "score": selected_score,
             "best_score": best_scores.mean(),
@@ -67,5 +71,10 @@ class DrivoRFMAgent(DrivoRAgent):
         losses = self._drivor_model.fm_generator.compute_losses(
             pred["fm_scene_features"], features["ego_status"][:, -1], targets["trajectory"]
         )
-        pred = dict(pred, fm_loss=losses["fm_loss"], fm_trajectory_loss=losses["trajectory_loss"])
+        pred = dict(
+            pred,
+            fm_loss=losses["fm_loss"],
+            fm_trajectory_loss=losses["trajectory_loss"],
+            fm_goal_loss=losses["goal_loss"],
+        )
         return self.loss(targets, pred, self._config, self.compute_score)

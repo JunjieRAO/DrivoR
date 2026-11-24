@@ -22,6 +22,7 @@ config:
     hidden_dim: 256
     num_heads: 8
     n_blocks: 3
+    goal_layers: 2
     mlp_ratio: 4.0
     dropout: 0.1
     train_timesteps: 2000
@@ -31,6 +32,8 @@ config:
     delta_mean: [2.1488245, 0.1119863]
     delta_std: [1.4607422, 0.5935637]
     traj_loss_weight: 0.5
+    goal_loss_weight: 1.0
+    goal_div_weight: 0.0
 
 loss:
   _target_: navsim.agents.drivoR.fm_agent.DrivoRFMLoss

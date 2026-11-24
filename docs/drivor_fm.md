@@ -31,17 +31,16 @@ Python package; no scheduler source is copied into this repository.
 | --- | --- |
 | Cameras | cam_f0, cam_b0, cam_l0, cam_r0; current frame [3] |
 | Visual scene tokens | 16 per camera, 64 total, dimension 256 |
-| FM cross-attention conditions | 64 visual scene tokens only |
-| FM motion prefix | z-score of current velocity times the trajectory interval, followed by [1, 0] |
-| Navigation | Four-component command MLP, broadcast-added to all projected DiT input tokens |
+| FM Stage 1 (Goal Decoder) | 64 learnable goal queries (`nn.Embedding(64, 256)`), 2 decoder blocks (inter-query SA + visual CA), predicting 4s endpoint `[x_8, y_8, cos(yaw_8), sin(yaw_8)]` |
+| FM Stage 2 (Conditional DiT) | Mode-isolated flattened DiT (256 hidden, 8 heads, 3 blocks, MLP ratio 4, dropout 0.1; no cross-candidate SA; adaLN residual visual CA) |
+| FM ego conditioning | 8D pose-invariant kinematics (velocity + acceleration) + 4D command MLP |
 | Physical initial state | Current local pose, normally [0, 0, 1, 0], used only for encoding/decoding |
-| FM DiT | 256 hidden, 8 heads, 3 blocks, MLP ratio 4, dropout 0.1 |
 | Training time grid / inference steps | 2000 / 8 |
-| Candidate count | 64 independent Gaussian noise samples |
-| Future trajectory | 8 poses over 4 seconds; 9 tokens including the motion prefix |
-| Data prediction | Per-step dx, dy and absolute local cos(yaw), sin(yaw) |
+| Candidate count | 64 goal-conditioned candidates per scene |
+| Future trajectory | 8 poses over 4 seconds flattened to 32D per candidate (`long_trajectory_additional_poses=-1`) |
+| Data prediction | Per-step dx, dy and absolute local cos(yaw), sin(yaw) conditioned on 4s goal pose |
 | Future XY normalization | Fixed per-axis z-score shared across all eight displacements |
-| Loss | data MSE + 0.5 * integrated XY L1 + original weighted score loss |
+| Loss | Stage 1 winner goal loss + Stage 2 conditional FM MSE + 0.5 * integrated XY L1 + original weighted score loss |
 | Scorer | Unchanged: dimension 256, 1 head, 4 layers, full 11D ego status |
 | LoRA | Original DINO LoRA, rank 32; original DINO weights stay frozen |
 

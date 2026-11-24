@@ -15,7 +15,7 @@ export MKL_NUM_THREADS="${MKL_NUM_THREADS:-1}"
 export OPENBLAS_NUM_THREADS="${OPENBLAS_NUM_THREADS:-1}"
 export HF_HUB_OFFLINE="${HF_HUB_OFFLINE:-1}"
 
-source_run="${FM1_SOURCE_RUN:-$NAVSIM_EXP_ROOT/ke/training_drivoR_FM1_Nav1_25epochs/11.04_16.31}"
+source_run="${FM_SOURCE_RUN:-${FM1_SOURCE_RUN:-$NAVSIM_EXP_ROOT/ke/training_drivoR_FM1_Nav1_25epochs/11.04_16.31}}"
 nft_run="${NFT_RUN:-$NAVSIM_EXP_ROOT/ke/fm1_nft_k64_round100_20261112_102529}"
 output="${OUTPUT_DIR:-$NAVSIM_EXP_ROOT/ke/fm1_nft_eval/navtest/$(basename "$nft_run")_$(date +%Y%m%d_%H%M%S)_$$}"
 log="${LOG_FILE:-$output.log}"
