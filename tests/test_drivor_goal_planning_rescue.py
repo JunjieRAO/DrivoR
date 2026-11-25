@@ -1,5 +1,6 @@
 """Planning rescue preserves the native flow, and scores the actual paired branches."""
 from collections import Counter
+import random
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -40,12 +41,13 @@ def case():
                            raw=raw, noise=noise, fails=fails)
 
 
-def sample(case):
-    return rescue.sample_with_fork(case.gen, case.scene, case.ego, case.raw, case.noise)
+def sample(case, **kwargs):
+    return rescue.sample_with_fork(case.gen, case.scene, case.ego, case.raw, case.noise, **kwargs)
 
 
+@pytest.mark.parametrize("fork_step", [4, 7])
 @torch.no_grad()
-def test_fork_and_zero_offset_suffix_match_native_frozen_goal_sampler(case):
+def test_fork_and_zero_offset_suffix_match_native_frozen_goal_sampler(case, fork_step):
     c = case
     recorded = []
     original = c.gen.predict_data
@@ -57,13 +59,13 @@ def test_fork_and_zero_offset_suffix_match_native_frozen_goal_sampler(case):
     with patch.object(c.gen, "predict_data", side_effect=capture):
         native = c.gen.sample_encoded(c.scene, c.ego, c.noise, source_goals=c.raw)
     assert len(recorded) == 8
-    terminal, poses, fork = sample(c)
-    torch.testing.assert_close(fork, recorded[4])
+    terminal, poses, fork = sample(c, fork_step=fork_step)
+    torch.testing.assert_close(fork, recorded[fork_step])
     torch.testing.assert_close(terminal, native)
     torch.testing.assert_close(poses, c.gen.decode_candidates(native, c.ego))
     with patch.object(c.gen, "predict_data", wraps=original) as predict:
-        suffix = rescue.advance_suffix(c.gen, c.scene, c.ego, c.raw, fork)
-    assert predict.call_count == 4
+        suffix = rescue.advance_suffix(c.gen, c.scene, c.ego, c.raw, fork, fork_step=fork_step)
+    assert predict.call_count == 8 - fork_step
     torch.testing.assert_close(suffix, native)
 
 
@@ -117,37 +119,72 @@ def test_multimetric_parent_uses_first_failure_with_reproducible_ties(case):
     np.testing.assert_array_equal(again, events)
 
 
-def run_branches(c, forks, ends, poses):
+def run_branches(c, forks, ends, poses, **kwargs):
     return rescue.planning_branches(c.gen, c.scene, c.ego, c.bank, c.slots, forks.reshape(3, 4, 8, 4),
                                     ends.reshape(3, 4, 8, 4), poses.reshape(3, 4, 8, 3), c.fails,
-                                    995, 11, "scene-a")
+                                    995, 11, "scene-a", **kwargs)
 
 
+@pytest.mark.parametrize("fork_step", [4, 7])
 @torch.no_grad()
-def test_branches_use_equal_opposite_offsets_at_shared_native_states(case):
+def test_branches_use_equal_opposite_offsets_at_shared_native_states(case, fork_step):
     c = case
-    ends, poses, forks = sample(c)
+    ends, poses, forks = sample(c, fork_step=fork_step)
     reference_parents, reference_events, vectors = directions(
         c, c.slots, poses.reshape(3, 4, 8, 3).cpu().numpy(), c.fails)
     expanded_slots = c.bank[:, np.repeat(c.slots, 12)]
     state = torch.get_rng_state().clone()
-    terminals, decoded, meta = run_branches(c, forks, ends, poses)
+    with patch.object(c.gen, "predict_data", wraps=c.gen.predict_data) as predict:
+        terminals, decoded, meta = run_branches(c, forks, ends, poses, fork_step=fork_step)
+    # 36 extra branches fit in one batch. Count the real DiT calls inside the production branch path.
+    assert predict.call_count == 8 - fork_step
     assert torch.equal(torch.get_rng_state(), state)
     for name in ("parents", "event", "zero", "duplicate_of"):
         assert np.asarray(meta[name]).shape == (3, 12)
     np.testing.assert_array_equal(meta["parents"], np.repeat(reference_parents, 2, axis=1))
     np.testing.assert_array_equal(meta["event"], np.repeat(reference_events, 2, axis=1))
     source = forks.reshape(3, 4, 8, 4)[np.arange(3)[:, None], reference_parents]
-    # Obtain the actual sigma entering the 5th native call. This catches wrong state-time scaling.
+    # Use the actual scheduler sigma at injection; retaining a fixed step-4 scale would fail for step 7.
     from diffusers import FlowMatchEulerDiscreteScheduler
     scheduler = FlowMatchEulerDiscreteScheduler(num_train_timesteps=c.gen.train_timesteps)
     scheduler.set_timesteps(8)
-    d = torch.from_numpy(vectors).to(source) * (1. - scheduler.sigmas[4])
+    d = torch.from_numpy(vectors).to(source) * (1. - scheduler.sigmas[fork_step])
     starts = torch.stack([source + d, source - d], dim=2).reshape(1, 36, 8, 4)
-    expected = rescue.advance_suffix(c.gen, c.scene, c.ego, expanded_slots, starts)
+    expected = rescue.advance_suffix(c.gen, c.scene, c.ego, expanded_slots, starts, fork_step=fork_step)
     torch.testing.assert_close(terminals.reshape_as(expected), expected, rtol=1e-5, atol=1e-6)
     torch.testing.assert_close(decoded.reshape(1, 36, 8, 3), c.gen.decode_candidates(expected, c.ego),
                                rtol=1e-5, atol=2e-5)
+
+
+@torch.no_grad()
+def test_fork_timing_keeps_default_pair_lineage_and_private_rng(case):
+    c = case
+    torch_state, numpy_state, python_state = torch.get_rng_state(), np.random.get_state(), random.getstate()
+    ends, poses, fork4 = sample(c)
+    default = run_branches(c, fork4, ends, poses)
+    ends4, poses4, explicit_fork4 = sample(c, fork_step=4)
+    assert torch.equal(fork4, explicit_fork4)
+    actual4 = run_branches(c, explicit_fork4, ends4, poses4, fork_step=4)
+    ends7, poses7, fork7 = sample(c, fork_step=7)
+    assert torch.equal(ends, ends7) and torch.equal(poses, poses7)
+    assert not torch.equal(fork4, fork7)
+    actual7 = run_branches(c, fork7, ends7, poses7, fork_step=7)
+    again7 = run_branches(c, fork7, ends7, poses7, fork_step=7)
+    assert not torch.equal(actual7[0], actual4[0])
+    for idx in (0, 1):
+        assert torch.equal(actual4[idx], default[idx])
+        assert torch.equal(actual7[idx], again7[idx])
+    for key in ("parents", "event"):
+        for result in (actual4, actual7, again7):
+            np.testing.assert_array_equal(result[2][key], default[2][key])
+    assert torch.equal(torch_state, torch.get_rng_state())
+    np.testing.assert_equal(numpy_state, np.random.get_state())
+    assert random.getstate() == python_state
+
+
+def test_invalid_fork_step_is_rejected(case):
+    with pytest.raises(ValueError):
+        sample(case, fork_step=6)
 
 
 @torch.no_grad()

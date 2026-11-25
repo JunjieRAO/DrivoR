@@ -64,6 +64,8 @@ def arguments():
     parser.add_argument("--rescue-draws", type=int, choices=(0, RESCUE_DRAWS), default=0,
                         help="Extra independent draws per selected four-unsafe goal in the three difficult buckets")
     parser.add_argument("--rescue-strategy", choices=("independent", "planning"), default="independent")
+    parser.add_argument("--rescue-fork-step", type=int, choices=planning.FORK_STEPS, default=planning.FORK_STEP,
+                        help="Native Euler updates completed before the planning intervention (default 4)")
     parser.add_argument("--rounds", type=int, default=100)
     parser.add_argument("--save-rounds", type=int, nargs="+", default=[25, 50, 100])
     parser.add_argument("--seed", type=int, default=0)
@@ -88,6 +90,8 @@ def arguments():
         parser.error("--winner-replay-weight must be in [0,1]")
     if args.rescue_strategy == "planning" and not args.rescue_draws:
         parser.error("--rescue-strategy planning requires --rescue-draws 12")
+    if args.rescue_strategy != "planning" and args.rescue_fork_step != planning.FORK_STEP:
+        parser.error("--rescue-fork-step applies only to --rescue-strategy planning")
     if not all(math.isfinite(x) and x > 0 for x in (args.lr, args.beta, args.max_grad_norm)):
         parser.error("Invalid optimizer or loss settings")
     return args
@@ -392,7 +396,8 @@ def extend_unsafe_goals(args, scorer, old, scene, ego, goals, slots, terminal, s
         parent_rows = np.arange(len(slots)).reshape(-1, DRAWS)[~safe4.any(axis=1)]
         extra_terminal, extra_poses, meta = planning.planning_branches(
             old, scene, ego, goals, triggers, forks[parent_rows], terminal[parent_rows],
-            original_poses[parent_rows], score["first_failure_s"][parent_rows], args.seed, round_id, token)
+            original_poses[parent_rows], score["first_failure_s"][parent_rows], args.seed, round_id, token,
+            fork_step=getattr(args, "rescue_fork_step", planning.FORK_STEP))
         extra_terminals = [extra_terminal.flatten(0, 1)]
         poses = extra_poses.flatten(0, 1).numpy()
     else:
@@ -462,7 +467,9 @@ def collect(args, agent, old, scorer, index, shard, round_id, device, *, replay_
                 raw = goals[i:i+1].index_select(1, torch.as_tensor(block, device=device))
                 noise = torch.randn(1, len(block), 8, 4, device=device, dtype=goals.dtype)
                 if getattr(args, "rescue_strategy", "independent") == "planning" and group in RESCUE_GROUPS:
-                    target, poses, fork = planning.sample_with_fork(old, scene[i:i+1], ego[i:i+1], raw, noise)
+                    target, poses, fork = planning.sample_with_fork(
+                        old, scene[i:i+1], ego[i:i+1], raw, noise,
+                        fork_step=getattr(args, "rescue_fork_step", planning.FORK_STEP))
                     fork_chunks.append(fork[0].cpu())
                 else:
                     target, poses = sample_fixed_goals(old, scene[i:i+1], ego[i:i+1], raw, noise)
@@ -776,7 +783,7 @@ def train(args, cleanup):
         metadata.update(training_scheme="goal-nft-independent-rescue-v1", rescue_groups=list(RESCUE_GROUPS),
                         rescue_rng="drivor-independent-rescue-v1/seed/round/token/slot")
         if args.rescue_strategy == "planning":
-            metadata.update(training_scheme="goal-nft-planning-rescue-v1", rescue_fork_step=planning.FORK_STEP,
+            metadata.update(training_scheme="goal-nft-planning-rescue-v1", rescue_fork_step=args.rescue_fork_step,
                             rescue_rng="drivor-planning-rescue-v1/seed/round/token/slot",
                             rescue_lateral_m=list(planning.LATERAL_M), rescue_lag_s=list(planning.LAG_S),
                             rescue_parent_policy="permuted_four_then_two_distinct_opposite_amplitude")
@@ -784,6 +791,7 @@ def train(args, cleanup):
         metadata.pop("rescue_draws")
     if args.rescue_strategy == "independent":
         metadata.pop("rescue_strategy")
+        metadata.pop("rescue_fork_step")
     output = args.output_dir.resolve()
     resume = args.resume_from.resolve() if args.resume_from else None
     if resume and resume.parent != output:

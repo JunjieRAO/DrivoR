@@ -9,6 +9,7 @@ from navsim.agents.drivoR.fm_goal_nft_model import sample_fixed_goals
 
 
 FORK_STEP = 4
+FORK_STEPS = (4, 7)
 STEPS = 8
 LATERAL_M = (.30, .70)
 LAG_S = (.25, .50)
@@ -17,14 +18,16 @@ POSES = 8
 
 
 @torch.no_grad()
-def sample_with_fork(gen, scene, ego, raw_goals, noise):
-    """Capture x at the fifth DiT input while running the unmodified native eight-step sampler."""
+def sample_with_fork(gen, scene, ego, raw_goals, noise, *, fork_step=FORK_STEP):
+    """Capture the next DiT input after the requested number of native Euler updates."""
     if gen.training or gen.dit.training or gen.inference_steps != STEPS or len(scene) != 1:
         raise ValueError("Expected one scene in eval mode and the native eight-step rollout")
+    if fork_step not in FORK_STEPS:
+        raise ValueError(f"Supported planning fork steps are {FORK_STEPS}")
     calls, captured = 0, []
     def capture(_module, inputs):
         nonlocal calls
-        if calls == FORK_STEP:
+        if calls == fork_step:
             captured.append(inputs[0].reshape_as(noise).detach().clone())
         calls += 1
     handle = gen.dit.register_forward_pre_hook(capture)
@@ -37,24 +40,26 @@ def sample_with_fork(gen, scene, ego, raw_goals, noise):
     return terminal, poses, captured[0]
 
 
-def _scheduler(gen, device):
+def _scheduler(gen, device, fork_step=FORK_STEP):
+    if fork_step not in FORK_STEPS:
+        raise ValueError(f"Supported planning fork steps are {FORK_STEPS}")
     scheduler = FlowMatchEulerDiscreteScheduler(num_train_timesteps=gen.train_timesteps)
     scheduler.set_timesteps(STEPS, device=device)
-    scheduler.set_begin_index(FORK_STEP)
+    scheduler.set_begin_index(fork_step)
     return scheduler
 
 
 @torch.no_grad()
-def advance_suffix(gen, scene, ego, raw_goals, mid):
+def advance_suffix(gen, scene, ego, raw_goals, mid, *, fork_step=FORK_STEP):
     """Continue the native Euler velocity update from the captured sigma, at a fixed source goal."""
     device = scene.device
     with torch.autocast(device.type, enabled=torch.is_autocast_enabled(device.type),
                         dtype=torch.get_autocast_dtype(device.type), cache_enabled=False):
         status = ego[:, -1] if ego.ndim == 3 else ego
         condition, ego_cond, origin = gen.denoising_conditions(scene, status)
-        scheduler = _scheduler(gen, device)
+        scheduler = _scheduler(gen, device, fork_step)
         x = mid.float()
-        for i in range(FORK_STEP, STEPS):
+        for i in range(fork_step, STEPS):
             sigma = scheduler.sigmas[i].to(device)
             pred = gen.predict_data(x, sigma.expand(len(scene)), condition, ego_cond, raw_goals, origin)
             x = scheduler.step((x-pred.float())/sigma, scheduler.timesteps[i], x).prev_sample
@@ -116,7 +121,8 @@ def plan_directions(seed, round_id, token, slots, poses, first_failure, origin, 
 
 
 @torch.no_grad()
-def planning_branches(gen, scene, ego, goals, slots, forks, parent_ends, parent_poses, first_failure, seed, round_id, token):
+def planning_branches(gen, scene, ego, goals, slots, forks, parent_ends, parent_poses, first_failure, seed, round_id, token,
+                      *, fork_step=FORK_STEP):
     """Use six +/- pairs at the four native parent midpoints. Return CPU tensors and draw-aligned lineage."""
     slots = np.asarray(slots, dtype=np.int64)
     device = scene.device
@@ -130,7 +136,7 @@ def planning_branches(gen, scene, ego, goals, slots, forks, parent_ends, parent_
     g = len(slots)
     row = torch.arange(g, device=device)[:, None]
     states = forks.to(device)[row, torch.as_tensor(parents, device=device)]
-    sigma = _scheduler(gen, device).sigmas[FORK_STEP].item()
+    sigma = _scheduler(gen, device, fork_step).sigmas[fork_step].item()
     offset = torch.as_tensor(vectors, device=device) * (1.-sigma)
     starts = torch.stack((states+offset, states-offset), dim=2).reshape(g, 12, POSES, 4)
     parents = np.repeat(parents, 2, axis=1)
@@ -139,7 +145,7 @@ def planning_branches(gen, scene, ego, goals, slots, forks, parent_ends, parent_
     terminals = []
     flat = starts.reshape(1, -1, POSES, 4)
     for j in range(0, flat.shape[1], 64):
-        terminals.append(advance_suffix(gen, scene, status, raw[:, j:j+64], flat[:, j:j+64]))
+        terminals.append(advance_suffix(gen, scene, status, raw[:, j:j+64], flat[:, j:j+64], fork_step=fork_step))
     terminal = torch.cat(terminals, dim=1)
     poses = gen.decode_candidates(terminal, status).reshape(g, 12, POSES, 3).cpu()
     terminal = terminal.reshape(g, 12, POSES, 4).cpu()
