@@ -35,6 +35,9 @@ from navsim.planning.script.run_training_drivor_fm1_nft import (
 
 GROUPS = ("0", "1-4", "5-16", "17-64")
 DRAWS = 4
+RESCUE_DRAWS = 12
+RESCUE_GROUPS = GROUPS[:3]
+PACK_FIELDS = ("safe", "positive", "negative", "pdm", "ep", "first_failure_s")
 POSITIVE_FAILURE_REASONS = (
     "route_projection", "negative_goal_progress", "short_endpoint",
     "plan_heading", "plan_endpoint", "comfort",
@@ -57,6 +60,8 @@ def arguments():
     parser.add_argument("--active-floor", type=int, default=32)
     parser.add_argument("--winner-replay-weight", type=float, default=0.,
                         help="Mix native winner supervised replay over every scheduled scene into experiment A")
+    parser.add_argument("--rescue-draws", type=int, choices=(0, RESCUE_DRAWS), default=0,
+                        help="Extra independent draws per selected four-unsafe goal in the three difficult buckets")
     parser.add_argument("--rounds", type=int, default=100)
     parser.add_argument("--save-rounds", type=int, nargs="+", default=[25, 50, 100])
     parser.add_argument("--seed", type=int, default=0)
@@ -230,29 +235,31 @@ def record_long_goal_progress(scores, stats):
 def pack_active_goals(scene, ego, goals, slots, terminal, scores, stats):
     """Within each active scene: equal goal masses, then 1:1 signs, then equal same-sign draws."""
     slots = np.asarray(slots, dtype=np.int64)
-    goal_ids = slots.reshape(-1, DRAWS)[:, 0]
-    if len(np.unique(goal_ids)) != len(goal_ids) or not np.array_equal(slots, np.repeat(goal_ids, DRAWS)):
-        raise ValueError("Each sampled native slot must have one block of four independent draws")
-    pos = np.asarray(scores["positive"], dtype=bool).reshape(-1, DRAWS)
-    neg = np.asarray(scores["negative"], dtype=bool).reshape(-1, DRAWS)
-    safe = np.asarray(scores["safe"], dtype=bool).reshape(-1, DRAWS)
-    if len(pos) != len(goal_ids) or (pos & neg).any() or not np.array_equal(neg, ~safe):
+    goal_ids, inverse, sizes = np.unique(slots, return_inverse=True, return_counts=True)
+    if (slots.ndim != 1 or not len(slots) or not np.isin(sizes, (DRAWS, DRAWS + RESCUE_DRAWS)).all()
+            or np.any(slots < 0) or np.any(slots >= len(goals))
+            or np.count_nonzero(slots[1:] != slots[:-1]) + 1 != len(goal_ids)):
+        raise ValueError("Each sampled native slot must have one contiguous group of 4 or 16 draws")
+    pos = np.asarray(scores["positive"], dtype=bool)
+    neg = np.asarray(scores["negative"], dtype=bool)
+    safe = np.asarray(scores["safe"], dtype=bool)
+    if pos.shape != slots.shape or neg.shape != slots.shape or (pos & neg).any() or not np.array_equal(neg, ~safe):
         raise ValueError("Inconsistent full-trajectory safety/quality labels")
-    p = pos.sum(axis=1)
-    n = neg.sum(axis=1)
+    p = np.bincount(inverse[pos], minlength=len(sizes))
+    n = np.bincount(inverse[neg], minlength=len(sizes))
     active = (p > 0) & (n > 0)
     count = int(active.sum())
     stats.update(sampled_goals=len(goal_ids), draws=len(slots), safe_draws=int(safe.sum()),
-                 positive_draws=int(pos.sum()), all_unsafe_goals=int((n == DRAWS).sum()),
-                 all_safe_goals=int((n == 0).sum()), mixed_no_positive_goals=int(((n > 0) & (n < DRAWS) & (p == 0)).sum()),
+                 positive_draws=int(pos.sum()), all_unsafe_goals=int((n == sizes).sum()),
+                 all_safe_goals=int((n == 0).sum()), mixed_no_positive_goals=int(((n > 0) & (n < sizes) & (p == 0)).sum()),
                  active_goals=count, active_scenes=int(count > 0),
                  sum_pdm=float(np.asarray(scores["pdm"]).sum()), sum_ep=float(np.asarray(scores["ep"]).sum()))
     if not count:
         return None
-    keep = (active[:, None] & (pos | neg)).ravel()
-    weights = .5 / count * (pos / np.maximum(p[:, None], 1) + neg / np.maximum(n[:, None], 1))
-    weights = weights.ravel()[keep]
-    rewards = pos.ravel()[keep]
+    keep = active[inverse] & (pos | neg)
+    weights = .5 / count * (pos / np.maximum(p[inverse], 1) + neg / np.maximum(n[inverse], 1))
+    weights = weights[keep]
+    rewards = pos[keep]
     if not (np.isclose(weights[rewards].sum(), .5) and np.isclose(weights[~rewards].sum(), .5)):
         raise ValueError("Per-scene positive and negative loss mass must each be 0.5")
     stats.update(active_positive_draws=int(rewards.sum()), active_negative_draws=int((~rewards).sum()))
@@ -260,6 +267,86 @@ def pack_active_goals(scene, ego, goals, slots, terminal, scores, stats):
     masks[~rewards] = failure_component_weights(np.asarray(scores["first_failure_s"])[keep][~rewards])
     return (scene, ego, torch.as_tensor(slots[keep]), goals, terminal[keep], torch.tensor(rewards, dtype=torch.float32),
             torch.tensor(weights, dtype=torch.float32), masks)
+
+
+def rescue_noise(seed, round_id, token, slot, draws, device, dtype):
+    key = f"drivor-independent-rescue-v1/{seed}/{round_id}/{token}/{int(slot)}".encode()
+    private_seed = int.from_bytes(hashlib.sha256(key).digest()[:8], "little") % (2**63-1)
+    rng = torch.Generator(device=device).manual_seed(private_seed)
+    return torch.randn(draws, 8, 4, generator=rng, device=device, dtype=dtype)
+
+
+def record_rescue(initial_slots, initial_scores, extra_slots, extra_scores, stats):
+    """Per-scene nested +4/+8/+12 outcomes. A safe but neutral draw does not recover a pair."""
+    raw = np.asarray(initial_slots).reshape(-1, DRAWS)
+    safe = np.asarray(initial_scores["safe"], dtype=bool).reshape(raw.shape)
+    positive = np.asarray(initial_scores["positive"], dtype=bool).reshape(raw.shape)
+    active = positive.any(axis=1) & (~safe).any(axis=1)
+    for key, value in dict(goals=len(raw), draws=safe.size, safe_draws=safe.sum(), positive_draws=positive.sum(),
+                           all_unsafe_goals=(~safe.any(axis=1)).sum(), active_goals=active.sum(),
+                           active_scenes=active.any()).items():
+        stats[("initial_four", key)] += int(value)
+    extra = np.asarray(extra_slots).reshape(-1, RESCUE_DRAWS)
+    stats[("rescue", "trigger_goals")] += len(extra)
+    stats[("rescue", "trigger_scenes")] += int(bool(len(extra)))
+    stats[("rescue", "draws")] += extra.size
+    if not len(extra):
+        return
+    if not np.array_equal(extra, np.repeat(raw[~safe.any(axis=1), :1], RESCUE_DRAWS, axis=1)):
+        raise ValueError("Extra draws must correspond exactly to all initially four-unsafe selected slots")
+    add_positive = np.asarray(extra_scores["positive"], dtype=bool).reshape(extra.shape)
+    add_safe = np.asarray(extra_scores["safe"], dtype=bool).reshape(extra.shape)
+    stats[("rescue", "safe_draws")] += int(add_safe.sum())
+    stats[("rescue", "positive_draws")] += int(add_positive.sum())
+    for k in (4, 8, 12):
+        recovered = int(add_positive[:, :k].any(axis=1).sum())
+        stats[("rescue", k, "goals")] += recovered
+        stats[("rescue", k, "scenes")] += int(recovered > 0)
+        stats[("rescue", k, "new_active_scenes")] += int(recovered > 0 and not active.any())
+    good = add_positive.any(axis=1)
+    if good.any():
+        # Each now-active rescued slot has four initial negatives; only extra draws can be positives.
+        goal_mass = 1. / (active.sum() + good.sum())
+        positive_mass = .5 * goal_mass * good.sum()
+        initial_negative_mass = .5 * goal_mass * (DRAWS / (DRAWS + (~add_safe[good]).sum(axis=1))).sum()
+        stats[("rescue", "positive_mass")] += positive_mass
+        stats[("rescue", "initial_negative_mass")] += initial_negative_mass
+        stats[("rescue", "extra_negative_mass")] += positive_mass - initial_negative_mass
+
+
+def extend_unsafe_goals(args, scorer, old, scene, ego, goals, slots, terminal, score, token, group, round_id, stats):
+    """Use the native sampler and labels; batch only additional work and leave the initial noise stream untouched."""
+    safe4 = np.asarray(score["safe"]).reshape(-1, DRAWS)
+    triggers = slots.reshape(-1, DRAWS)[~safe4.any(axis=1), 0] if group in RESCUE_GROUPS else []
+    extra_slots = np.repeat(triggers, RESCUE_DRAWS).astype(np.int64)
+    if not len(extra_slots):
+        record_rescue(slots, score, extra_slots, {}, stats)
+        return slots, terminal, score
+    noise = torch.cat([rescue_noise(args.seed, round_id, token, slot, RESCUE_DRAWS, goals.device, goals.dtype)
+                       for slot in triggers])
+    extra_terminals, extra_poses = [], []
+    for start in range(0, len(noise), 64):
+        rows = slice(start, start + 64)
+        ids = torch.as_tensor(extra_slots[rows], device=goals.device)
+        target, poses = sample_fixed_goals(old, scene, ego, goals.index_select(1, ids), noise[None, rows])
+        if not torch.isfinite(poses).all() or not torch.isfinite(target).all():
+            raise FloatingPointError(f"Nonfinite independent rollout for {token}")
+        extra_terminals.append(target[0].cpu())
+        extra_poses.append(poses[0].cpu())
+    poses = torch.cat(extra_poses).numpy()
+    # Simulator/score metrics compare each candidate independently to the reference. Use bounded batches.
+    chunks = [slice(j, j + 128) for j in range(0, len(extra_slots), 128)]
+    extra_score_chunks = scorer.score([token] * len(chunks), [poses[s] for s in chunks],
+                                      [goals[0].cpu().numpy()] * len(chunks), [extra_slots[s] for s in chunks])
+    extra = {k: np.concatenate([s[k] for s in extra_score_chunks])
+             for k in (*PACK_FIELDS, "plan_goal_error_m", "sim_goal_error_m")}
+    record_rescue(slots, score, extra_slots, extra, stats)
+    stats.update(sum_plan_error=float(extra["plan_goal_error_m"].sum()),
+                 sum_sim_error=float(extra["sim_goal_error_m"].sum()))
+    combined_slots = np.concatenate((slots, extra_slots))
+    order = np.argsort(combined_slots, kind="stable")
+    combined_scores = {k: np.concatenate((score[k], extra[k]))[order] for k in PACK_FIELDS}
+    return combined_slots[order], torch.cat([terminal, *extra_terminals])[order], combined_scores
 
 
 @torch.no_grad()
@@ -319,6 +406,11 @@ def collect(args, agent, old, scorer, index, shard, round_id, device, *, replay_
                 sum_plan_error=float(np.asarray(score["plan_goal_error_m"]).sum()),
                 sum_sim_error=float(np.asarray(score["sim_goal_error_m"]).sum()),
             )
+            if getattr(args, "rescue_draws", 0):
+                slots, terminal, score = extend_unsafe_goals(
+                    args, scorer, old, scene[i:i+1], ego[i:i+1], goals[i:i+1], slots, terminal, score,
+                    tokens[i], batch[i][1], round_id, stats[batch[i][1]],
+                )
             rows = pack_active_goals(scene[i].cpu(), ego[i].cpu(), goals_cpu[i], slots, terminal,
                                      score, stats[batch[i][1]])
             if rows is not None:
@@ -488,10 +580,49 @@ def long_goal_progress_report(counts, scope):
     }
 
 
-def report(counts, divisor):
+def rescue_report(counts, divisor, winner_weight):
+    # Values here are coefficients in the complete objective, including the 0.9 NFT mixture.
+    def coefficient(key):
+        return float((1. - winner_weight) * counts[("rescue", key)] / divisor)
+    positive = coefficient("positive_mass")
+    initial_negative = coefficient("initial_negative_mass")
+    extra_negative = coefficient("extra_negative_mass")
+    return {
+        "initial_four": {k: int(counts[("initial_four", k)]) for k in (
+            "goals", "draws", "safe_draws", "positive_draws", "all_unsafe_goals", "active_goals", "active_scenes")},
+        "independent_rescue": {
+            **{k: int(counts[("rescue", k)]) for k in
+               ("trigger_goals", "trigger_scenes", "draws", "safe_draws", "positive_draws")},
+            "prefix": {f"plus_{k}": {v: int(counts[("rescue", k, v)]) for v in
+                                     ("goals", "scenes", "new_active_scenes")} for k in (4, 8, 12)},
+            "recovered_goal_positive_objective_mass": positive,
+            "recovered_goal_initial_negative_objective_mass": initial_negative,
+            "recovered_goal_extra_negative_objective_mass": extra_negative,
+            "all_extra_draws_objective_mass": positive + extra_negative,
+            "all_recovered_goals_objective_mass": positive + initial_negative + extra_negative,
+        },
+        "final": {k: int(counts[k]) for k in ("sampled_goals", "draws", "safe_draws", "positive_draws",
+                                             "all_unsafe_goals", "active_goals", "active_scenes")},
+        "diagnostic_scope": "Pairwise distances, positive rejection diagnostics and long-goal histograms use the initial four draws. Top-level active counts, sampled quality and endpoint errors use all final draws.",
+    }
+
+
+def check_rescue_counts(counts):
+    def initial(key):
+        return counts[("initial_four", key)]
+    extra = counts[("rescue", "draws")]
+    if (counts["draws"] != initial("draws") + extra or extra != RESCUE_DRAWS * counts[("rescue", "trigger_goals")]
+            or counts["sampled_goals"] != initial("goals")
+            or counts["active_goals"] != initial("active_goals") + counts[("rescue", RESCUE_DRAWS, "goals")]
+            or counts["active_scenes"] != initial("active_scenes") + counts[("rescue", RESCUE_DRAWS, "new_active_scenes")]):
+        raise RuntimeError("Initial/extended draw counts and recovered pair counts disagree")
+
+
+def report(counts, divisor, rescue_draws=0, winner_weight=0.):
     def mean(key):
         return counts[key] / counts["draws"] if counts["draws"] else None
     return {
+        **(rescue_report(counts, divisor, winner_weight) if rescue_draws else {}),
         **{key: int(counts[key]) for key in (
             "scenes", "terminal_passing_goals", "eligible_goals", "navigation_veto_goals", "sampled_goals", "draws", "safe_draws",
             "positive_draws", "all_unsafe_goals", "all_safe_goals", "mixed_no_positive_goals",
@@ -554,6 +685,11 @@ def train(args, cleanup):
     else:
         # Exact original experiment identity allows unmodified A checkpoints to resume.
         metadata.pop("winner_replay_weight")
+    if args.rescue_draws:
+        metadata.update(training_scheme="goal-nft-independent-rescue-v1", rescue_groups=list(RESCUE_GROUPS),
+                        rescue_rng="drivor-independent-rescue-v1/seed/round/token/slot")
+    else:
+        metadata.pop("rescue_draws")
     output = args.output_dir.resolve()
     resume = args.resume_from.resolve() if args.resume_from else None
     if resume and resume.parent != output:
@@ -592,6 +728,13 @@ def train(args, cleanup):
         groups, total = merge_stats(local, world)
         if total["scenes"] != len(selected):
             raise RuntimeError("Distributed scene count differs from the scheduled round")
+        if args.rescue_draws:
+            for group in GROUPS:
+                counts = groups[group]
+                check_rescue_counts(counts)
+                expected = counts[("initial_four", "all_unsafe_goals")] if group in RESCUE_GROUPS else 0
+                if counts[("rescue", "trigger_goals")] != expected:
+                    raise RuntimeError(f"Independent rescue trigger count differs from four-unsafe goals in {group}")
         active = total["active_scenes"]
         divisor = max(args.active_floor, active)
         rollout_seconds = time.monotonic() - start
@@ -602,8 +745,9 @@ def train(args, cleanup):
         rng_states = gather_rng_states(device) if save else None
         with rank_zero_io(rank, world) as writer:
             if writer:
-                record = {"round": round_id, **report(total, divisor), **metrics, "normalization_scenes": divisor,
-                          "groups": {g: report(groups[g], divisor) for g in GROUPS},
+                report_options = (divisor, args.rescue_draws, args.winner_replay_weight)
+                record = {"round": round_id, **report(total, *report_options), **metrics, "normalization_scenes": divisor,
+                          "groups": {g: report(groups[g], *report_options) for g in GROUPS},
                           "rollout_seconds": rollout_seconds, "round_compute_seconds": time.monotonic() - start}
                 line = json.dumps(record, allow_nan=False)
                 with (output / "rounds.jsonl").open("a", encoding="utf-8") as journal:

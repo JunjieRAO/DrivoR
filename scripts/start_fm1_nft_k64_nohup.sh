@@ -8,7 +8,7 @@ if (( $# < 2 )) && [[ "$mode" == road_round_event_all_fast ]]; then
 fi
 
 usage() {
-  printf 'Usage: bash %s [goal_a|goal_a_replay|road_round_event_all_fast|road_round_event_fast|road_round_event|road_round|road_repair|scheme_b|expert_safety25|expert_rare16|expert_rare4|expert_rare|expert|control] [round100|round250|round400|round665|epoch1] [resume_checkpoint]\n' "${BASH_SOURCE[0]}" >&2
+  printf 'Usage: bash %s [goal_a|goal_a_replay|goal_b_independent|road_round_event_all_fast|road_round_event_fast|road_round_event|road_round|road_repair|scheme_b|expert_safety25|expert_rare16|expert_rare4|expert_rare|expert|control] [round100|round250|round400|round665|epoch1] [resume_checkpoint]\n' "${BASH_SOURCE[0]}" >&2
 }
 if (( $# > 3 )); then usage; exit 2; fi
 
@@ -23,14 +23,18 @@ launcher="$(realpath -- "${BASH_SOURCE[0]}")"
 cd "$(dirname "$launcher")/.."
 
 entry_args=()
-if [[ "$mode" == goal_a || "$mode" == goal_a_replay ]]; then
+if [[ "$mode" == goal_a || "$mode" == goal_a_replay || "$mode" == goal_b_independent ]]; then
   [[ "$duration" == round100 ]] || { printf '%s supports round100\n' "$mode" >&2; exit 2; }
   experiment=fm_goal_nft_A_short050_navveto
   entry_args=(goal_a)
   objective=()
-  if [[ "$mode" == goal_a_replay ]]; then
+  if [[ "$mode" == goal_a_replay || "$mode" == goal_b_independent ]]; then
     experiment+="_winner_sft010"
     objective=(--winner-replay-weight 0.10)
+  fi
+  if [[ "$mode" == goal_b_independent ]]; then
+    experiment+="_independent12"
+    objective+=(--rescue-draws 12)
   fi
 elif [[ "$mode" == road_round || "$mode" == road_round_event || "$mode" == road_round_event_fast || "$mode" == road_round_event_all_fast ]]; then
   experiment="fm1_nft_k64_road_round_4s_pos20_6_1_type1_2_1_xp_pdms_discount"
@@ -80,12 +84,12 @@ case "$duration" in
   epoch1)   schedule=(--epochs 1 --save-rounds 100 250 400 665) ;;
   *) printf 'Unknown duration %s\n' "$duration" >&2; usage; exit 2 ;;
 esac
-if [[ "$mode" == goal_a || "$mode" == goal_a_replay ]]; then
+if [[ "$mode" == goal_a || "$mode" == goal_a_replay || "$mode" == goal_b_independent ]]; then
   schedule=(--rounds 100 --save-rounds 25 50 100)
 fi
 
 exp_root="$PWD/exp"
-if [[ "$mode" == goal_a_replay ]]; then
+if [[ "$mode" == goal_a_replay || "$mode" == goal_b_independent ]]; then
   exp_root="${NAVSIM_EXP_ROOT:-$exp_root}"
 fi
 mkdir -p "$exp_root/logs"
