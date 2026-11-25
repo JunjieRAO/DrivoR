@@ -1,0 +1,545 @@
+"""Experiment A: NFT on native four-draw mixed goals, with only the FM DiT trainable."""
+import argparse
+from collections import Counter
+from contextlib import ExitStack
+import csv
+from dataclasses import dataclass
+from datetime import timedelta
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import random
+import time
+
+import numpy as np
+import torch
+import torch.distributed as dist
+
+from navsim.agents.drivoR.fm_goal_nft_model import (
+    get_native_goals, goal_nft_loss, prepare_goal_generators, sample_fixed_goals,
+)
+from navsim.agents.drivoR.fm_goal_nft_scoring import FMGoalNFTScorer
+from navsim.agents.drivoR.fm_nft_checkpoint import (
+    gather_rng_states, load_training_checkpoint, restore_training_checkpoint, training_state,
+)
+from navsim.agents.drivoR.fm_nft_runtime import NEGATIVE_EVENT_WINDOW_SECONDS, load_agent, load_train_index, scene_inputs
+from navsim.planning.script.run_training_drivor_fm1_nft import (
+    atomic_output, lock_run_directory, make_checkpoint, prepare_resume_history,
+    rank_zero_io, save_checkpoint, update_old,
+)
+
+
+GROUPS = ("0", "1-4", "5-16", "17-64")
+DRAWS = 4
+POSITIVE_FAILURE_REASONS = (
+    "route_projection", "negative_goal_progress", "short_endpoint",
+    "plan_heading", "plan_endpoint", "comfort",
+)
+# Upper-inclusive distance bins: 1 cm up to 5 m, with wider intervals in the far tail.
+ABS_PROGRESS_ERROR_UPPER_M = np.asarray((
+    *range(1, 501), *range(510, 2001, 10), *range(2100, 10001, 100), 20000, 50000, 100000,
+)) / 100.
+LONG_GOAL_POPULATIONS = ("all", "positive", "active_positive")
+
+
+def arguments():
+    parser = argparse.ArgumentParser(description=__doc__)
+    for name in ("base-checkpoint", "agent-config", "data-root", "metric-cache", "pools", "output-dir"):
+        parser.add_argument("--" + name, type=Path, required=True)
+    parser.add_argument("--resume-from", type=Path)
+    parser.add_argument("--allow-partial-pools", action="store_true", help="Use a navtrain subset for a smoke test")
+    parser.add_argument("--scene-quotas", type=int, nargs=4, default=[8, 24, 32, 64], metavar=("H0", "H1", "H2", "CONTROL"))
+    parser.add_argument("--goal-caps", type=int, nargs=4, default=[64, 32, 32, 16])
+    parser.add_argument("--active-floor", type=int, default=32)
+    parser.add_argument("--rounds", type=int, default=100)
+    parser.add_argument("--save-rounds", type=int, nargs="+", default=[25, 50, 100])
+    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--rollout-batch-size", type=int, default=2, help="Scenes per encoder/scorer batch on each rank")
+    parser.add_argument("--minibatch-size", type=int, default=32, help="Local denoiser loss rows per gradient microbatch")
+    parser.add_argument("--reward-workers", type=int, default=2)
+    parser.add_argument("--lr", type=float, default=1e-5)
+    parser.add_argument("--ema-decay", type=float, default=.9)
+    parser.add_argument("--beta", type=float, default=1.)
+    parser.add_argument("--max-grad-norm", type=float, default=1.)
+    parser.add_argument("--device", choices=("cpu", "cuda"), default="cuda")
+    args = parser.parse_args()
+    if min(args.scene_quotas) < 0 or sum(args.scene_quotas) == 0:
+        parser.error("Scene quotas must be nonnegative and request at least one scene")
+    if min(args.goal_caps) < 1 or max(args.goal_caps) > 64:
+        parser.error("Each goal cap must be in [1, 64]")
+    if min(args.rounds, args.rollout_batch_size, args.minibatch_size, args.active_floor, *args.save_rounds) < 1:
+        parser.error("Round counts, batch sizes and denominator floor must be positive")
+    if args.reward_workers < 0 or not 0 <= args.ema_decay < 1:
+        parser.error("Expected nonnegative workers and EMA decay in [0,1)")
+    if not all(math.isfinite(x) and x > 0 for x in (args.lr, args.beta, args.max_grad_norm)):
+        parser.error("Invalid optimizer or loss settings")
+    return args
+
+
+def bucket(count):
+    if count == 0:
+        return GROUPS[0]
+    if count <= 4:
+        return GROUPS[1]
+    if count <= 16:
+        return GROUPS[2]
+    return GROUPS[3]
+
+
+def read_pools(path, index, quotas, allow_partial):
+    pools = {g: [] for g in GROUPS}
+    expected = set(index)
+    seen = set()
+    with path.open(newline="") as stream:
+        for row in csv.DictReader(stream):
+            token = row["token"]
+            count = int(row["baseline_safe"])
+            group = row["group"]
+            passing = int(row["passing_goals"])
+            eligible = int(row["eligible_goals"])
+            if (token in seen or token not in expected or not 0 <= count <= 64 or group != bucket(count)
+                    or not 0 <= eligible <= passing <= 64):
+                raise ValueError(f"Invalid frozen navtrain screening row: {row}")
+            seen.add(token)
+            if eligible:
+                pools[group].append(token)
+    if not allow_partial and seen != expected:
+        raise ValueError(f"Frozen screening covers {len(seen)} of {len(expected)} navtrain scenes")
+    for group, quota in zip(GROUPS, quotas):
+        pools[group].sort()
+        if quota > len(pools[group]):
+            raise ValueError(f"{group} requires {quota} distinct scenes, pool contains {len(pools[group])}")
+    return pools
+
+
+def sample_round(pools, quotas, seed, round_id):
+    rng = random.Random(f"drivor-goal-nft-a/{seed}/round/{round_id}")
+    selected = [(token, group) for group, quota in zip(GROUPS, quotas)
+                for token in rng.sample(pools[group], quota)]
+    rng.shuffle(selected)
+    return selected
+
+
+def failure_component_weights(first_s):
+    """First NC/DAC/TTC windows on the scorer's 100 ms grid; normalize each negative once."""
+    dt = .1
+    first_s = np.asarray(first_s, dtype=np.float64)
+    if (first_s.ndim != 2 or first_s.shape[1] != 3 or np.any(np.isnan(first_s))
+            or not np.all(np.isfinite(first_s).any(axis=1))):
+        raise ValueError("Each selected negative needs at least one first failure time")
+    finite = first_s[np.isfinite(first_s)]
+    if np.any(finite < 0) or np.any(finite > 4 + 1e-6) or not np.allclose(finite / dt, np.rint(finite / dt)):
+        raise ValueError("Invalid first failure time on the 4 s simulator grid")
+    ticks = np.rint(first_s / dt)[:, :, None]
+    left, right = np.rint(np.asarray(NEGATIVE_EVENT_WINDOW_SECONDS) / dt)
+    frame = np.arange(40)
+    union = ((ticks + left <= frame) & (frame < ticks + right)).any(axis=1)
+    bins = union.reshape(-1, 8, 5).sum(axis=2)
+    if (bins.sum(axis=1) == 0).any():
+        raise ValueError("Empty negative event window")
+    weights = torch.tensor(bins / bins.sum(axis=1, keepdims=True), dtype=torch.float32)
+    return weights[:, :, None].expand(-1, -1, 4) / 4
+
+
+@dataclass
+class MixedRows:
+    scene: torch.Tensor
+    ego: torch.Tensor
+    source: torch.Tensor
+    slot: torch.Tensor
+    raw_goals: torch.Tensor
+    terminals: torch.Tensor
+    rewards: torch.Tensor
+    weights: torch.Tensor
+    masks: torch.Tensor
+
+
+def record_positive_rejections(scores, stats):
+    """Count overlapping failures and exact single-gate gains for this scene's sampled goals."""
+    safe = np.asarray(scores["safe"], dtype=bool).reshape(-1, DRAWS)
+    positive = np.asarray(scores["positive"], dtype=bool).reshape(safe.shape)
+    masks = scores["positive_failure_masks"]
+    if set(masks) != set(POSITIVE_FAILURE_REASONS):
+        raise ValueError(f"Unexpected positive failure masks: {tuple(masks)}")
+
+    failures = np.stack([masks[reason] for reason in POSITIVE_FAILURE_REASONS])
+    valid = np.asarray(scores["positive_relaxation_valid"])
+    if (failures.shape != (len(POSITIVE_FAILURE_REASONS), safe.size) or failures.dtype != np.bool_
+            or valid.shape != (safe.size,) or valid.dtype != np.bool_):
+        raise ValueError("Expected boolean positive diagnostics for every sampled trajectory")
+    failures = failures.reshape(len(POSITIVE_FAILURE_REASONS), *safe.shape)
+    fail_count = failures.sum(axis=0)
+    if not np.array_equal(positive, safe & (fail_count == 0)):
+        raise ValueError("Positive labels disagree with the per-gate rejection diagnostics")
+
+    rejected = safe & ~positive
+    has_negative = (~safe).any(axis=1)
+    mixed_rejected = rejected & has_negative[:, None]
+    stats["rejected_safe_draws"] += int(rejected.sum())
+    stats["mixed_rejected_safe_draws"] += int(mixed_rejected.sum())
+    has_positive = positive.any(axis=1)
+    scene_already_active = (has_positive & has_negative).any()
+    # A new pair needs an existing unsafe draw and a safe draw failing only this gate.
+    # An undefined measurement cannot establish that the goal would qualify.
+    recoverable = mixed_rejected & ~has_positive[:, None] & (fail_count == 1) & valid.reshape(safe.shape)
+    for reason, failed in zip(POSITIVE_FAILURE_REASONS, failures, strict=True):
+        new_goals = (recoverable & failed).any(axis=1)
+        stats[(reason, "safe_draws")] += int((rejected & failed).sum())
+        stats[(reason, "mixed_safe_draws")] += int((mixed_rejected & failed).sum())
+        stats[(reason, "extra_active_goals_if_removed")] += int(new_goals.sum())
+        stats[(reason, "extra_active_scenes_if_removed")] += int(not scene_already_active and new_goals.any())
+
+
+def record_long_goal_progress(scores, stats):
+    """Observe simulated progress independently of labels, using mergeable fixed-size histograms."""
+    observation = scores["long_goal_progress"]
+    moving = np.asarray(observation["moving"])
+    error = np.asarray(observation["error_m"], dtype=np.float64)
+    tolerance = np.asarray(observation["tolerance_m"], dtype=np.float64)
+    safe = np.asarray(scores["safe"], dtype=bool)
+    positive = np.asarray(scores["positive"], dtype=bool)
+    if (moving.dtype != np.bool_ or moving.ndim != 1
+            or not (error.shape == tolerance.shape == safe.shape == positive.shape == moving.shape)):
+        raise ValueError("Expected one moving-goal flag, signed error and tolerance per sampled trajectory")
+    has_negative = (~safe).reshape(-1, DRAWS).any(axis=1).repeat(DRAWS)
+    valid = np.isfinite(error) & np.isfinite(tolerance) & (tolerance >= 0.)
+    long_positive = moving & positive
+    for scope, included in (("all", moving), ("positive", long_positive), ("active_positive", long_positive & has_negative)):
+        measured = included & valid
+        observed = error[measured]
+        absolute = np.abs(observed)
+        stats[(scope, "long_draws")] += int(included.sum())
+        stats[(scope, "valid_draws")] += len(observed)
+        stats[(scope, "undershoot_draws")] += int((observed < -tolerance[measured]).sum())
+        stats[(scope, "overshoot_draws")] += int((observed > tolerance[measured]).sum())
+        stats[(scope, "signed_error_sum")] += float(observed.sum())
+        stats[(scope, "abs_error_sum")] += float(absolute.sum())
+        indices, frequencies = np.unique(np.searchsorted(ABS_PROGRESS_ERROR_UPPER_M, absolute), return_counts=True)
+        for index, frequency in zip(indices, frequencies, strict=True):
+            stats[(scope, "abs_error_bin", int(index))] += int(frequency)
+
+
+def pack_active_goals(scene, ego, goals, slots, terminal, scores, stats):
+    """Within each active scene: equal goal masses, then 1:1 signs, then equal same-sign draws."""
+    slots = np.asarray(slots, dtype=np.int64)
+    goal_ids = slots.reshape(-1, DRAWS)[:, 0]
+    if len(np.unique(goal_ids)) != len(goal_ids) or not np.array_equal(slots, np.repeat(goal_ids, DRAWS)):
+        raise ValueError("Each sampled native slot must have one block of four independent draws")
+    pos = np.asarray(scores["positive"], dtype=bool).reshape(-1, DRAWS)
+    neg = np.asarray(scores["negative"], dtype=bool).reshape(-1, DRAWS)
+    safe = np.asarray(scores["safe"], dtype=bool).reshape(-1, DRAWS)
+    if len(pos) != len(goal_ids) or (pos & neg).any() or not np.array_equal(neg, ~safe):
+        raise ValueError("Inconsistent full-trajectory safety/quality labels")
+    p = pos.sum(axis=1)
+    n = neg.sum(axis=1)
+    active = (p > 0) & (n > 0)
+    count = int(active.sum())
+    stats.update(sampled_goals=len(goal_ids), draws=len(slots), safe_draws=int(safe.sum()),
+                 positive_draws=int(pos.sum()), all_unsafe_goals=int((n == DRAWS).sum()),
+                 all_safe_goals=int((n == 0).sum()), mixed_no_positive_goals=int(((n > 0) & (n < DRAWS) & (p == 0)).sum()),
+                 active_goals=count, active_scenes=int(count > 0),
+                 sum_pdm=float(np.asarray(scores["pdm"]).sum()), sum_ep=float(np.asarray(scores["ep"]).sum()))
+    if not count:
+        return None
+    keep = (active[:, None] & (pos | neg)).ravel()
+    weights = .5 / count * (pos / np.maximum(p[:, None], 1) + neg / np.maximum(n[:, None], 1))
+    weights = weights.ravel()[keep]
+    rewards = pos.ravel()[keep]
+    if not (np.isclose(weights[rewards].sum(), .5) and np.isclose(weights[~rewards].sum(), .5)):
+        raise ValueError("Per-scene positive and negative loss mass must each be 0.5")
+    stats.update(active_positive_draws=int(rewards.sum()), active_negative_draws=int((~rewards).sum()))
+    masks = torch.full((len(weights), 8, 4), 1 / 32, dtype=torch.float32)
+    masks[~rewards] = failure_component_weights(np.asarray(scores["first_failure_s"])[keep][~rewards])
+    return (scene, ego, torch.as_tensor(slots[keep]), goals, terminal[keep], torch.tensor(rewards, dtype=torch.float32),
+            torch.tensor(weights, dtype=torch.float32), masks)
+
+
+@torch.no_grad()
+def collect(args, agent, old, scorer, index, shard, round_id, device):
+    stats = {g: Counter() for g in GROUPS}
+    caps = dict(zip(GROUPS, args.goal_caps))
+    active_rows = []
+    for start in range(0, len(shard), args.rollout_batch_size):
+        batch = shard[start:start + args.rollout_batch_size]
+        tokens = [token for token, _ in batch]
+        scene, ego = scene_inputs(agent, index, tokens, device)
+        goals = get_native_goals(old, scene, ego)
+        goals_cpu = goals.cpu()
+        checks = scorer.screen(tokens, goals_cpu.numpy(), ego[:, -4:].cpu().numpy())
+        pending = []
+        for i, ((token, group), check) in enumerate(zip(batch, checks, strict=True)):
+            eligible = np.flatnonzero(check["eligible"])
+            terminal_pass = np.asarray(check["goal_pass"], dtype=bool)
+            excluded = terminal_pass & np.asarray(check["navigation_veto"], dtype=bool)
+            if not np.array_equal(terminal_pass & ~excluded, check["eligible"]):
+                raise ValueError(f"Navigation veto and terminal eligibility disagree for {token}")
+            stats[group].update(scenes=1, terminal_passing_goals=int(terminal_pass.sum()),
+                                eligible_goals=len(eligible), navigation_veto_goals=int(excluded.sum()))
+            if not len(eligible):
+                continue
+            slot_rng = random.Random(f"drivor-goal-nft-a/{args.seed}/{round_id}/goals/{token}")
+            selected = sorted(slot_rng.sample(eligible.tolist(), min(caps[group], len(eligible))))
+            slots = np.repeat(selected, DRAWS)
+            target_chunks, pose_chunks = [], []
+            # Keep activations comparable to a native K=64 call, including when up to 256 draws are needed.
+            for block in np.array_split(slots, math.ceil(len(slots) / 64)):
+                raw = goals[i:i+1].index_select(1, torch.as_tensor(block, device=device))
+                noise = torch.randn(1, len(block), 8, 4, device=device, dtype=goals.dtype)
+                target, poses = sample_fixed_goals(old, scene[i:i+1], ego[i:i+1], raw, noise)
+                if not torch.isfinite(poses).all() or not torch.isfinite(target).all():
+                    raise FloatingPointError(f"Nonfinite rollout for {token}")
+                target_chunks.append(target[0].cpu())
+                pose_chunks.append(poses[0].cpu())
+            pending.append((i, slots, torch.cat(target_chunks), torch.cat(pose_chunks)))
+        if not pending:
+            continue
+        scores = scorer.score([tokens[i] for i, *_ in pending], [p.numpy() for _, _, _, p in pending],
+                              [goals_cpu[i].numpy() for i, *_ in pending], [slots for _, slots, *_ in pending])
+        pairs = torch.triu_indices(DRAWS, DRAWS, offset=1)
+        for (i, slots, terminal, poses), score in zip(pending, scores, strict=True):
+            record_positive_rejections(score, stats[batch[i][1]])
+            record_long_goal_progress(score, stats[batch[i][1]])
+            xy = poses[:, :, :2].reshape(-1, DRAWS, 8, 2)
+            pair_distance = torch.linalg.vector_norm(xy[:, pairs[0]] - xy[:, pairs[1]], dim=-1)
+            stats[batch[i][1]].update(
+                pairs=pair_distance.shape[0] * pair_distance.shape[1],
+                sum_ade=float(pair_distance.mean(dim=-1).sum()), sum_fde=float(pair_distance[:, :, -1].sum()),
+                sum_plan_error=float(np.asarray(score["plan_goal_error_m"]).sum()),
+                sum_sim_error=float(np.asarray(score["sim_goal_error_m"]).sum()),
+            )
+            rows = pack_active_goals(scene[i].cpu(), ego[i].cpu(), goals_cpu[i], slots, terminal,
+                                     score, stats[batch[i][1]])
+            if rows is not None:
+                active_rows.append(rows)
+    if not active_rows:
+        return None, stats
+    scenes, egos, slots, banks, terminals, rewards, weights, masks = zip(*active_rows)
+    sources = torch.repeat_interleave(torch.arange(len(scenes)), torch.tensor([len(s) for s in slots]))
+    return MixedRows(torch.stack(scenes), torch.stack(egos), sources, torch.cat(slots), torch.stack(banks),
+                     torch.cat(terminals), torch.cat(rewards), torch.cat(weights), torch.cat(masks)), stats
+
+
+def merge_stats(local, world):
+    shards = [local]
+    if world > 1:
+        shards = [None] * world
+        dist.all_gather_object(shards, local)
+    result = {g: Counter() for g in GROUPS}
+    total = Counter()
+    for shard in shards:
+        for group, counts in shard.items():
+            result[group].update(counts)
+            total.update(counts)
+    return result, total
+
+
+def sum_gradients(parameters, device):
+    """One global sum after variable numbers of local microbatches, including entirely idle ranks."""
+    present = torch.tensor([p.grad is not None for p in parameters], dtype=torch.int32, device=device)
+    buffer = torch.cat([(p.grad if p.grad is not None else torch.zeros_like(p)).reshape(-1) for p in parameters])
+    dist.all_reduce(present, op=dist.ReduceOp.MAX)
+    dist.all_reduce(buffer, op=dist.ReduceOp.SUM)
+    offset = 0
+    for param, received in zip(parameters, present.tolist()):
+        if received:
+            param.grad = buffer[offset:offset + param.numel()].view_as(param)
+        offset += param.numel()
+
+
+def optimize(args, current, old, optimizer, rows, active_scenes, world, device):
+    metrics = ("nft_loss", "positive_loss", "negative_loss", "old_deviation_mse")
+    info = dict.fromkeys(metrics, 0.)
+    info.update(optimizer_steps=0, grad_norm=0.)
+    optimizer.zero_grad(set_to_none=True)
+    if not active_scenes:
+        return info
+    divisor = max(args.active_floor, active_scenes)
+    totals = torch.zeros(len(metrics) + 1, device=device, dtype=torch.float64)
+    if rows is not None:
+        for ix in torch.randperm(len(rows.rewards)).split(args.minibatch_size):
+            scene_ids = rows.source[ix]
+            # Always recover the exact source slot from the same immutable, frozen scene goal bank.
+            source_goals = rows.raw_goals[scene_ids, rows.slot[ix]]
+            loss, logs = goal_nft_loss(
+                current, old, rows.scene[scene_ids].to(device), rows.ego[scene_ids].to(device), source_goals.to(device),
+                rows.terminals[ix].to(device), rows.rewards[ix].to(device), beta=args.beta,
+                candidate_multipliers=rows.weights[ix].to(device), component_weights=rows.masks[ix].to(device),
+            )
+            (loss * (len(ix) / divisor)).backward()
+            totals[:-1] += torch.stack([logs[key].detach().double() for key in metrics]) * len(ix)
+            totals[-1] += len(ix)
+    parameters = [p for p in current.dit.parameters() if p.requires_grad]
+    if world > 1:
+        sum_gradients(parameters, device)
+        dist.all_reduce(totals, op=dist.ReduceOp.SUM)
+    grad_norm = torch.nn.utils.clip_grad_norm_(parameters, args.max_grad_norm, error_if_nonfinite=True).item()
+    optimizer.step()
+    update_old(old.dit, current.dit, args.ema_decay)
+    count = totals[-1].item()
+    if count <= 0:
+        raise RuntimeError("Active scenes reported but no training rows were materialized")
+    info.update(zip(metrics, (totals[:-1] / count).tolist()))
+    info.update(nft_loss=totals[0].item() / divisor, optimizer_steps=1, grad_norm=grad_norm)
+    return info
+
+
+def long_goal_progress_report(counts, scope):
+    draws = counts[(scope, "long_draws")]
+    valid = counts[(scope, "valid_draws")]
+    under = counts[(scope, "undershoot_draws")]
+    over = counts[(scope, "overshoot_draws")]
+    edges = ABS_PROGRESS_ERROR_UPPER_M
+    cumulative = np.cumsum([counts[(scope, "abs_error_bin", i)] for i in range(len(edges) + 1)])
+    if cumulative[-1] != valid:
+        raise ValueError("Long-goal error histogram and number of finite observations disagree")
+
+    def percentile_interval(percent):
+        if valid == 0:
+            return None
+        rank = (percent * valid + 99) // 100
+        index = np.searchsorted(cumulative, rank)
+        return [float(edges[index - 1]) if index else 0., float(edges[index]) if index < len(edges) else None]
+
+    return {
+        "draws": draws, "valid_draws": valid, "invalid_draws": draws - valid,
+        "undershoot_draws": under, "overshoot_draws": over, "within_tolerance_draws": valid - under - over,
+        "mean_signed_error_m": counts[(scope, "signed_error_sum")] / valid if valid else None,
+        "mean_abs_error_m": counts[(scope, "abs_error_sum")] / valid if valid else None,
+        "abs_error_p50_interval_m": percentile_interval(50), "abs_error_p90_interval_m": percentile_interval(90),
+    }
+
+
+def report(counts, divisor):
+    def mean(key):
+        return counts[key] / counts["draws"] if counts["draws"] else None
+    return {
+        **{key: int(counts[key]) for key in (
+            "scenes", "terminal_passing_goals", "eligible_goals", "navigation_veto_goals", "sampled_goals", "draws", "safe_draws",
+            "positive_draws", "all_unsafe_goals", "all_safe_goals", "mixed_no_positive_goals",
+            "active_scenes", "active_goals", "active_positive_draws", "active_negative_draws",
+        )},
+        "positive_loss_mass": .5 * counts["active_scenes"] / divisor,
+        "negative_loss_mass": .5 * counts["active_scenes"] / divisor,
+        "long_goal_progress": {scope: long_goal_progress_report(counts, scope) for scope in LONG_GOAL_POPULATIONS},
+        "positive_rejections": {
+            "safe_draws": int(counts["rejected_safe_draws"]),
+            "mixed_safe_draws": int(counts["mixed_rejected_safe_draws"]),
+            "by_reason": {
+                reason: {key: int(counts[(reason, key)]) for key in (
+                    "safe_draws", "mixed_safe_draws", "extra_active_goals_if_removed", "extra_active_scenes_if_removed",
+                )} for reason in POSITIVE_FAILURE_REASONS
+            },
+        },
+        "sampled_safe_fraction": mean("safe_draws"), "sampled_mean_pdm": mean("sum_pdm"),
+        "sampled_mean_ep": mean("sum_ep"),
+        "plan_goal_error_m": mean("sum_plan_error"), "sim_goal_error_m": mean("sum_sim_error"),
+        "same_goal_pair_ade_m": counts["sum_ade"] / counts["pairs"] if counts["pairs"] else None,
+        "same_goal_pair_fde_m": counts["sum_fde"] / counts["pairs"] if counts["pairs"] else None,
+    }
+
+
+def train(args, cleanup):
+    rank, world = int(os.environ.get("RANK", "0")), int(os.environ.get("WORLD_SIZE", "1"))
+    local_rank = int(os.environ.get("LOCAL_RANK", "0"))
+    device = torch.device("cuda", local_rank) if args.device == "cuda" else torch.device("cpu")
+    if device.type == "cuda":
+        torch.cuda.set_device(device)
+    if world > 1:
+        dist.init_process_group(backend="nccl" if device.type == "cuda" else "gloo", timeout=timedelta(hours=1))
+    torch.manual_seed(args.seed)
+    np.random.seed(args.seed % 2**32)
+    random.seed(args.seed)
+    index = load_train_index(args.data_root, args.metric_cache)
+    pools = read_pools(args.pools, index, args.scene_quotas, args.allow_partial_pools)
+    pool_hash = hashlib.sha256(args.pools.read_bytes()).hexdigest()
+    if world > 1:
+        hashes = [None] * world
+        dist.all_gather_object(hashes, pool_hash)
+        if len(set(hashes)) != 1:
+            raise ValueError("Ranks loaded different frozen training pools")
+    metadata = {k: str(v.resolve()) if isinstance(v, Path) else v for k, v in vars(args).items()}
+    # The native checkpoint needs an epoch index; stratified rounds sample with replacement across rounds.
+    nominal_rounds_per_epoch = math.ceil(sum(len(p) for p in pools.values()) / sum(args.scene_quotas))
+    metadata.update(training_scheme="goal-nft-experiment-a-v1", rounds_per_epoch=nominal_rounds_per_epoch,
+                    world_size=world, draws_per_goal=DRAWS, sampling_steps=8, pool_sha256=pool_hash,
+                    pool_scenes={k: len(v) for k, v in pools.items()}, trainable="fm_generator.dit",
+                    negative_window_seconds=list(NEGATIVE_EVENT_WINDOW_SECONDS), short_goal_error_m=.50,
+                    short_goal_progress_m=2., long_goal_progress_rule="monitor_only",
+                    near_stop_min_goal_progress_m=-.50,
+                    near_stop_max_goal_displacement_m=.50, positive_goal_mass=.5, negative_goal_mass=.5,
+                    goal_filter="terminal safety plus veto only definite navigation conflicts")
+    output = args.output_dir.resolve()
+    resume = args.resume_from.resolve() if args.resume_from else None
+    if resume and resume.parent != output:
+        raise ValueError("Resume checkpoint must be located in --output-dir")
+    with rank_zero_io(rank, world) as writer:
+        if writer:
+            lock_run_directory(output, bool(resume), cleanup)
+    checkpoint = load_training_checkpoint(resume, metadata) if resume else None
+    completed = checkpoint["global_step"] if checkpoint is not None else 0
+    if completed > args.rounds:
+        raise ValueError("Requested stopping round precedes the resume checkpoint")
+    native_source = resume or args.base_checkpoint
+    agent = load_agent(args.agent_config, native_source, device)
+    current, old = prepare_goal_generators(agent)
+    optimizer = torch.optim.AdamW(current.dit.parameters(), lr=args.lr, weight_decay=0.)
+    scorer = FMGoalNFTScorer(args.metric_cache, args.reward_workers)
+    cleanup.callback(scorer.close)
+    if checkpoint is not None:
+        restore_training_checkpoint(checkpoint, current, old, optimizer, device, rank)
+        del checkpoint
+    with rank_zero_io(rank, world) as writer:
+        if writer:
+            if resume:
+                prepare_resume_history(output, completed, completed < args.rounds)
+            with atomic_output(output / "config.json") as handle:
+                handle.write((json.dumps(metadata, indent=2) + "\n").encode())
+            print(json.dumps(metadata), flush=True)
+
+    for round_id in range(completed + 1, args.rounds + 1):
+        start = time.monotonic()
+        selected = sample_round(pools, args.scene_quotas, args.seed, round_id)
+        torch.manual_seed(args.seed + 100003 * round_id + rank)
+        rows, local = collect(args, agent, old, scorer, index, selected[rank::world], round_id, device)
+        groups, total = merge_stats(local, world)
+        if total["scenes"] != len(selected):
+            raise RuntimeError("Distributed scene count differs from the scheduled round")
+        active = total["active_scenes"]
+        divisor = max(args.active_floor, active)
+        rollout_seconds = time.monotonic() - start
+        metrics = optimize(args, current, old, optimizer, rows, active, world, device)
+        save = round_id in args.save_rounds or round_id == args.rounds
+        rng_states = gather_rng_states(device) if save else None
+        with rank_zero_io(rank, world) as writer:
+            if writer:
+                record = {"round": round_id, **report(total, divisor), **metrics, "normalization_scenes": divisor,
+                          "groups": {g: report(groups[g], divisor) for g in GROUPS},
+                          "rollout_seconds": rollout_seconds, "round_compute_seconds": time.monotonic() - start}
+                line = json.dumps(record, allow_nan=False)
+                with (output / "rounds.jsonl").open("a", encoding="utf-8") as journal:
+                    journal.write(line + "\n")
+                    if save:
+                        journal.flush()
+                        os.fsync(journal.fileno())
+                if save:
+                    epoch = (round_id - 1) // nominal_rounds_per_epoch
+                    payload = make_checkpoint(native_source, current, round_id, epoch, metadata)
+                    payload["nft_training_state"] = training_state(old, optimizer, rng_states)
+                    save_checkpoint(output / f"round_{round_id:03d}.ckpt", payload)
+                    del payload
+                print(line, flush=True)
+
+
+def main():
+    try:
+        with ExitStack() as cleanup:
+            train(arguments(), cleanup)
+    finally:
+        if dist.is_initialized():
+            dist.destroy_process_group()
+
+
+if __name__ == "__main__":
+    main()

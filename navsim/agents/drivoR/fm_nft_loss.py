@@ -54,7 +54,7 @@ def _normalized_mse(prediction, target, component_weights=None):
 
 
 def nft_loss(current_gen, old_gen, scene_features, ego_status, terminal, weights, beta=1.0,
-             candidate_multipliers=None, component_weights=None):
+             candidate_multipliers=None, component_weights=None, *, source_goals=None):
     """Train on one encoded rollout [T,4] and one positive probability per row."""
     if not math.isfinite(beta) or beta <= 0:
         raise ValueError("NFT beta must be positive and finite")
@@ -84,18 +84,28 @@ def nft_loss(current_gen, old_gen, scene_features, ego_status, terminal, weights
     ego = ego_status.detach()
     r = weights.detach().to(target)
     state, sigma = current_gen.training_input(target)
-    with torch.no_grad():
-        old_cond = old_gen.conditioning_inputs(context, ego)
-        goal_indices = old_gen.match_goal_indices(target, old_cond[2], old_cond[3]) if hasattr(old_gen, "match_goal_indices") else None
-        if goal_indices is not None:
-            anchor = old_gen.predict_data(state, sigma, *old_cond, goal_indices=goal_indices).float()
-        else:
-            anchor = old_gen.predict_data(state, sigma, *old_cond).float()
-    cur_cond = current_gen.conditioning_inputs(context, ego)
-    if goal_indices is not None:
-        prediction = current_gen.predict_data(state, sigma, *cur_cond, goal_indices=goal_indices).float()
+    if source_goals is not None:
+        if source_goals.shape != (count, 4):
+            raise ValueError("Provide the recorded physical source goal [N,4] for every trajectory")
+        goals = source_goals.detach()
+        with torch.no_grad():
+            old_scene, old_ego, old_origin = old_gen.denoising_conditions(context, ego)
+            anchor = old_gen.predict_data(state, sigma, old_scene, old_ego, goals, old_origin).float()
+        cur_scene, cur_ego, cur_origin = current_gen.denoising_conditions(context, ego)
+        prediction = current_gen.predict_data(state, sigma, cur_scene, cur_ego, goals, cur_origin).float()
     else:
-        prediction = current_gen.predict_data(state, sigma, *cur_cond).float()
+        with torch.no_grad():
+            old_cond = old_gen.conditioning_inputs(context, ego)
+            goal_indices = old_gen.match_goal_indices(target, old_cond[2], old_cond[3]) if hasattr(old_gen, "match_goal_indices") else None
+            if goal_indices is not None:
+                anchor = old_gen.predict_data(state, sigma, *old_cond, goal_indices=goal_indices).float()
+            else:
+                anchor = old_gen.predict_data(state, sigma, *old_cond).float()
+        cur_cond = current_gen.conditioning_inputs(context, ego)
+        if goal_indices is not None:
+            prediction = current_gen.predict_data(state, sigma, *cur_cond, goal_indices=goal_indices).float()
+        else:
+            prediction = current_gen.predict_data(state, sigma, *cur_cond).float()
     if anchor.ndim == 4:
         err = (anchor - target[:, None]).square()
         if component_weights is not None:

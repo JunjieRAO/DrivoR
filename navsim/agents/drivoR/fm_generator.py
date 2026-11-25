@@ -263,10 +263,15 @@ class FlowMatchingGenerator(nn.Module):
             dist = (pred_goals.float()[..., :2] - target_pos[:, None]).abs().sum(-1) + torch.linalg.norm(p_unit - t_unit[:, None], dim=-1)
             return dist.argmin(dim=1)
 
-    def conditioning_inputs(self, scene_features, ego_status):
+    def denoising_conditions(self, scene_features, ego_status):
+        """Compute Stage-2 scene and ego inputs without running the goal decoder."""
         condition = self.conditions(scene_features)
         ego_cond = self.ego_encoder(self.ego_features(ego_status).to(condition["encoding"].dtype))
         initial_state = self.initial_state(ego_status)
+        return condition, ego_cond, initial_state
+
+    def conditioning_inputs(self, scene_features, ego_status):
+        condition, ego_cond, initial_state = self.denoising_conditions(scene_features, ego_status)
         pred_goals = self.predict_goals(condition, ego_cond)
         return condition, ego_cond, pred_goals, initial_state
 
@@ -311,7 +316,7 @@ class FlowMatchingGenerator(nn.Module):
         return poses.reshape(batch_size, count, self.num_poses, 3)
 
     @torch.no_grad()
-    def sample_encoded(self, scene_features, ego_status, noise=None):
+    def sample_encoded(self, scene_features, ego_status, noise=None, *, source_goals=None):
         """Native Euler endpoints in [normalized dx, normalized dy, cos(yaw), sin(yaw)]."""
         device_type = scene_features.device.type
         with torch.autocast(
@@ -320,17 +325,27 @@ class FlowMatchingGenerator(nn.Module):
             dtype=torch.get_autocast_dtype(device_type),
             cache_enabled=False,
         ):
+            if source_goals is not None:
+                return self._sample_encoded(scene_features, ego_status, noise, source_goals=source_goals)
             return self._sample_encoded(scene_features, ego_status, noise)
 
-    def _sample_encoded(self, scene_features, ego_status, noise):
+    def _sample_encoded(self, scene_features, ego_status, noise, *, source_goals=None):
         batch_size = scene_features.shape[0]
         was_training = self.dit.training
         was_goal_training = self.goal_decoder.training
         self.dit.eval()
         self.goal_decoder.eval()
         try:
-            condition, ego_cond, pred_goals, initial_state = self.conditioning_inputs(scene_features, ego_status)
-            shape = (batch_size, self.num_candidates, self.num_poses, 4)
+            if source_goals is None:
+                condition, ego_cond, pred_goals, initial_state = self.conditioning_inputs(scene_features, ego_status)
+            else:
+                if (source_goals.ndim != 3 or source_goals.shape[0] != batch_size
+                        or source_goals.shape[-1] != 4 or source_goals.shape[1] < 1):
+                    raise ValueError("Provide physical source goals [B,Q,4] with at least one goal")
+                condition, ego_cond, initial_state = self.denoising_conditions(scene_features, ego_status)
+                pred_goals = source_goals.detach()
+            count = pred_goals.shape[1]
+            shape = (batch_size, count, self.num_poses, 4)
             if noise is None:
                 noise = torch.randn(shape, device=scene_features.device, dtype=torch.float32)
             if tuple(noise.shape) != shape:
@@ -338,7 +353,7 @@ class FlowMatchingGenerator(nn.Module):
             noisy_data = noise.to(device=scene_features.device, dtype=torch.float32)
             scene_chunk = (
                 batch_size if self.chunk_size == 0
-                else max(1, math.ceil(self.chunk_size / self.num_candidates))
+                else max(1, math.ceil(self.chunk_size / count))
             )
             endpoints = []
             for start in range(0, batch_size, scene_chunk):
