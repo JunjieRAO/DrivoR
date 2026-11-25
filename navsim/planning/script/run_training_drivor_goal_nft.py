@@ -63,7 +63,7 @@ def arguments():
                         help="Mix native winner supervised replay over every scheduled scene into experiment A")
     parser.add_argument("--rescue-draws", type=int, choices=(0, RESCUE_DRAWS), default=0,
                         help="Extra independent draws per selected four-unsafe goal in the three difficult buckets")
-    parser.add_argument("--rescue-strategy", choices=("independent", "planning"), default="independent")
+    parser.add_argument("--rescue-strategy", choices=("independent", "planning", "random"), default="independent")
     parser.add_argument("--rescue-fork-step", type=int, choices=planning.FORK_STEPS, default=planning.FORK_STEP,
                         help="Native Euler updates completed before the planning intervention (default 4)")
     parser.add_argument("--rounds", type=int, default=100)
@@ -88,10 +88,10 @@ def arguments():
         parser.error("Expected nonnegative workers and EMA decay in [0,1)")
     if not 0 <= args.winner_replay_weight <= 1:
         parser.error("--winner-replay-weight must be in [0,1]")
-    if args.rescue_strategy == "planning" and not args.rescue_draws:
-        parser.error("--rescue-strategy planning requires --rescue-draws 12")
-    if args.rescue_strategy != "planning" and args.rescue_fork_step != planning.FORK_STEP:
-        parser.error("--rescue-fork-step applies only to --rescue-strategy planning")
+    if args.rescue_strategy in ("planning", "random") and not args.rescue_draws:
+        parser.error("A paired branch strategy requires --rescue-draws 12")
+    if args.rescue_strategy == "independent" and args.rescue_fork_step != planning.FORK_STEP:
+        parser.error("--rescue-fork-step requires a paired branch strategy")
     if not all(math.isfinite(x) and x > 0 for x in (args.lr, args.beta, args.max_grad_norm)):
         parser.error("Invalid optimizer or loss settings")
     return args
@@ -341,6 +341,17 @@ def restore_planning_labels(extra, original, parent_rows, meta, stats):
     stats[("planning", "unique_nonzero_draws")] += int(unique.sum())
     stats[("planning", "unique_positive_draws")] += int((positive & unique).sum())
     stats[("planning", "goals_without_nonzero_direction")] += int(zero.all(axis=1).sum())
+    if "reference_l2" in meta:
+        reference, actual, cosine = (meta[k] for k in ("reference_l2", "random_l2", "direction_cosine"))
+        nonzero = reference > 0
+        if (not np.isfinite(cosine).all() or not np.array_equal(actual == 0, ~nonzero)
+                or not np.allclose(reference, actual, atol=0, rtol=1.e-6)):
+            raise ValueError("Random and reference directions have inconsistent norms")
+        stats[("random_direction", "pairs")] += int(reference.size)
+        stats[("random_direction", "nonzero_pairs")] += int(nonzero.sum())
+        stats[("random_direction", "cosine")] += float(cosine[nonzero].sum())
+        stats[("random_direction", "abs_cosine")] += float(np.abs(cosine[nonzero]).sum())
+        stats[("random_direction", "relative_norm_error")] += float(np.abs(actual[nonzero] / reference[nonzero] - 1).sum())
     for e, name in enumerate(planning.EVENTS):
         choices = meta["event"] == e
         recovered = (choices & positive & unique).any(axis=1)
@@ -392,12 +403,13 @@ def extend_unsafe_goals(args, scorer, old, scene, ego, goals, slots, terminal, s
         record_rescue(slots, score, extra_slots, {}, stats)
         return slots, terminal, score
     meta = None
-    if getattr(args, "rescue_strategy", "independent") == "planning":
+    strategy = getattr(args, "rescue_strategy", "independent")
+    if strategy in ("planning", "random"):
         parent_rows = np.arange(len(slots)).reshape(-1, DRAWS)[~safe4.any(axis=1)]
         extra_terminal, extra_poses, meta = planning.planning_branches(
             old, scene, ego, goals, triggers, forks[parent_rows], terminal[parent_rows],
             original_poses[parent_rows], score["first_failure_s"][parent_rows], args.seed, round_id, token,
-            fork_step=getattr(args, "rescue_fork_step", planning.FORK_STEP))
+            fork_step=getattr(args, "rescue_fork_step", planning.FORK_STEP), strategy=strategy)
         extra_terminals = [extra_terminal.flatten(0, 1)]
         poses = extra_poses.flatten(0, 1).numpy()
     else:
@@ -466,7 +478,7 @@ def collect(args, agent, old, scorer, index, shard, round_id, device, *, replay_
             for block in np.array_split(slots, math.ceil(len(slots) / 64)):
                 raw = goals[i:i+1].index_select(1, torch.as_tensor(block, device=device))
                 noise = torch.randn(1, len(block), 8, 4, device=device, dtype=goals.dtype)
-                if getattr(args, "rescue_strategy", "independent") == "planning" and group in RESCUE_GROUPS:
+                if getattr(args, "rescue_strategy", "independent") in ("planning", "random") and group in RESCUE_GROUPS:
                     target, poses, fork = planning.sample_with_fork(
                         old, scene[i:i+1], ego[i:i+1], raw, noise,
                         fork_step=getattr(args, "rescue_fork_step", planning.FORK_STEP))
@@ -676,6 +688,7 @@ def rescue_report(counts, divisor, winner_weight, strategy="independent"):
     positive = coefficient("positive_mass")
     initial_negative = coefficient("initial_negative_mass")
     extra_negative = coefficient("extra_negative_mass")
+    nonzero = counts[("random_direction", "nonzero_pairs")]
     return {
         "initial_four": {k: int(counts[("initial_four", k)]) for k in (
             "goals", "draws", "safe_draws", "positive_draws", "all_unsafe_goals", "active_goals", "active_scenes")},
@@ -694,7 +707,12 @@ def rescue_report(counts, divisor, winner_weight, strategy="independent"):
             **{k: int(counts[("planning", k)]) for k in ("zero_draws", "duplicate_draws", "unique_nonzero_draws",
                                                          "unique_positive_draws", "goals_without_nonzero_direction")},
             "by_parent_first_failure": {name: planning_event_report(counts, name) for name in planning.EVENTS},
-        }} if strategy == "planning" else {}),
+        }} if strategy in ("planning", "random") else {}),
+        **({"random_direction_audit": {
+            "pairs": int(counts[("random_direction", "pairs")]), "nonzero_pairs": int(nonzero),
+            **{f"mean_{key}": (counts[("random_direction", key)] / nonzero if nonzero else None)
+               for key in ("cosine", "abs_cosine", "relative_norm_error")},
+        }} if strategy == "random" else {}),
         "final": {k: int(counts[k]) for k in ("sampled_goals", "draws", "safe_draws", "positive_draws",
                                              "all_unsafe_goals", "active_goals", "active_scenes")},
         "diagnostic_scope": "Pairwise distances, positive rejection diagnostics and long-goal histograms use the initial four draws. Top-level active counts, sampled quality and endpoint errors use all final draws.",
@@ -782,11 +800,15 @@ def train(args, cleanup):
     if args.rescue_draws:
         metadata.update(training_scheme="goal-nft-independent-rescue-v1", rescue_groups=list(RESCUE_GROUPS),
                         rescue_rng="drivor-independent-rescue-v1/seed/round/token/slot")
-        if args.rescue_strategy == "planning":
-            metadata.update(training_scheme="goal-nft-planning-rescue-v1", rescue_fork_step=args.rescue_fork_step,
+        if args.rescue_strategy in ("planning", "random"):
+            metadata.update(training_scheme=f"goal-nft-{args.rescue_strategy}-rescue-v1", rescue_fork_step=args.rescue_fork_step,
                             rescue_rng="drivor-planning-rescue-v1/seed/round/token/slot",
                             rescue_lateral_m=list(planning.LATERAL_M), rescue_lag_s=list(planning.LAG_S),
                             rescue_parent_policy="permuted_four_then_two_distinct_opposite_amplitude")
+            if args.rescue_strategy == "random":
+                metadata.update(rescue_random_rng="drivor-random-rescue-v1/seed/round/token/slot/pair",
+                                rescue_direction="smooth_xy_first_harmonic_tangent_yaw",
+                                rescue_norm_match="per_pair_encoded_l2")
     else:
         metadata.pop("rescue_draws")
     if args.rescue_strategy == "independent":
