@@ -20,7 +20,7 @@ import torch.distributed as dist
 from navsim.agents.drivoR.fm_goal_nft_model import (
     get_native_goals, goal_nft_loss, prepare_goal_generators, sample_fixed_goals,
 )
-from navsim.agents.drivoR.fm_goal_nft_scoring import FMGoalNFTScorer
+from navsim.agents.drivoR.fm_goal_training_scorer import TrainingFMGoalNFTScorer
 from navsim.agents.drivoR import fm_goal_planning_rescue as planning
 from navsim.agents.drivoR.fm_nft_checkpoint import (
     gather_rng_states, load_training_checkpoint, restore_training_checkpoint, training_state,
@@ -807,7 +807,10 @@ def train(args, cleanup):
     agent = load_agent(args.agent_config, native_source, device)
     current, old = prepare_goal_generators(agent)
     optimizer = torch.optim.AdamW(current.dit.parameters(), lr=args.lr, weight_decay=0.)
-    scorer = FMGoalNFTScorer(args.metric_cache, args.reward_workers)
+    scorer = TrainingFMGoalNFTScorer(args.metric_cache, args.reward_workers)
+    if rank == 0:
+        print(f"Goal NFT scoring: {args.reward_workers if args.reward_workers > 1 else 1} execution thread(s) per rank; "
+              "one private deserialized metric-cache LRU (capacity 4) per execution thread.", flush=True)
     cleanup.callback(scorer.close)
     if checkpoint is not None:
         restore_training_checkpoint(checkpoint, current, old, optimizer, device, rank)

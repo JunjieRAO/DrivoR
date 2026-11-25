@@ -14,6 +14,7 @@ export OMP_NUM_THREADS="${OMP_NUM_THREADS:-1}"
 export MKL_NUM_THREADS="${MKL_NUM_THREADS:-1}"
 export OPENBLAS_NUM_THREADS="${OPENBLAS_NUM_THREADS:-1}"
 export HF_HUB_OFFLINE="${HF_HUB_OFFLINE:-1}"
+export PYTHONFAULTHANDLER="${PYTHONFAULTHANDLER:-1}"
 
 IFS=',' read -r -a devices <<< "$CUDA_VISIBLE_DEVICES"
 if [[ ${1:-} == goal_a ]]; then
