@@ -21,6 +21,7 @@ from navsim.agents.drivoR.fm_goal_nft_model import (
     get_native_goals, goal_nft_loss, prepare_goal_generators, sample_fixed_goals,
 )
 from navsim.agents.drivoR.fm_goal_nft_scoring import FMGoalNFTScorer
+from navsim.agents.drivoR import fm_goal_planning_rescue as planning
 from navsim.agents.drivoR.fm_nft_checkpoint import (
     gather_rng_states, load_training_checkpoint, restore_training_checkpoint, training_state,
 )
@@ -62,6 +63,7 @@ def arguments():
                         help="Mix native winner supervised replay over every scheduled scene into experiment A")
     parser.add_argument("--rescue-draws", type=int, choices=(0, RESCUE_DRAWS), default=0,
                         help="Extra independent draws per selected four-unsafe goal in the three difficult buckets")
+    parser.add_argument("--rescue-strategy", choices=("independent", "planning"), default="independent")
     parser.add_argument("--rounds", type=int, default=100)
     parser.add_argument("--save-rounds", type=int, nargs="+", default=[25, 50, 100])
     parser.add_argument("--seed", type=int, default=0)
@@ -84,6 +86,8 @@ def arguments():
         parser.error("Expected nonnegative workers and EMA decay in [0,1)")
     if not 0 <= args.winner_replay_weight <= 1:
         parser.error("--winner-replay-weight must be in [0,1]")
+    if args.rescue_strategy == "planning" and not args.rescue_draws:
+        parser.error("--rescue-strategy planning requires --rescue-draws 12")
     if not all(math.isfinite(x) and x > 0 for x in (args.lr, args.beta, args.max_grad_norm)):
         parser.error("Invalid optimizer or loss settings")
     return args
@@ -314,7 +318,68 @@ def record_rescue(initial_slots, initial_scores, extra_slots, extra_scores, stat
         stats[("rescue", "extra_negative_mass")] += positive_mass - initial_negative_mass
 
 
-def extend_unsafe_goals(args, scorer, old, scene, ego, goals, slots, terminal, score, token, group, round_id, stats):
+def restore_planning_labels(extra, original, parent_rows, meta, stats):
+    """Keep true parent labels for null interventions, and the first real measurement for repeated branches."""
+    parent = parent_rows[np.arange(len(parent_rows))[:, None], meta["parents"]]
+    zero, duplicate = meta["zero"], meta["duplicate_of"]
+    repeated = duplicate >= 0
+    for key, values in extra.items():
+        grid = values.reshape(*zero.shape, *values.shape[1:])
+        grid[zero] = original[key][parent[zero]]
+        for g, j in zip(*np.nonzero(repeated), strict=True):
+            grid[g, j] = grid[g, duplicate[g, j]]
+    positive = extra["positive"].reshape(zero.shape)
+    if extra["safe"].reshape(zero.shape)[zero].any():
+        raise RuntimeError("A null planning intervention must retain the original parent's unsafe outcome")
+    unique = ~zero & ~repeated
+    stats[("planning", "zero_draws")] += int(zero.sum())
+    stats[("planning", "duplicate_draws")] += int(repeated.sum())
+    stats[("planning", "unique_nonzero_draws")] += int(unique.sum())
+    stats[("planning", "unique_positive_draws")] += int((positive & unique).sum())
+    stats[("planning", "goals_without_nonzero_direction")] += int(zero.all(axis=1).sum())
+    for e, name in enumerate(planning.EVENTS):
+        choices = meta["event"] == e
+        recovered = (choices & positive & unique).any(axis=1)
+        for k, v in dict(draws=choices.sum(), trigger_goals=choices.any(axis=1).sum(),
+                         trigger_scenes=choices.any(), zero_draws=(choices & zero).sum(),
+                         duplicate_draws=(choices & repeated).sum(), unique_positive_draws=(choices & positive & unique).sum(),
+                         recovered_goals=recovered.sum(), recovered_scenes=recovered.any()).items():
+            stats[("planning", name, k)] += int(v)
+
+
+def record_planning_displacement(extra_poses, original_poses, parent_rows, first_failure_s, meta, stats):
+    """Final physical plan change vs its actual failed parent, including nulls and repeated branches."""
+    parent = parent_rows[np.arange(len(parent_rows))[:, None], meta["parents"]].ravel()
+    kinds = meta["event"].ravel()
+    event_s = np.asarray(first_failure_s)[parent, kinds]
+    original_xy = np.asarray(original_poses)[parent, :, :2]
+    delta = np.linalg.norm(np.asarray(extra_poses)[:, :, :2].astype(np.float64) - original_xy, axis=-1)
+    if not np.isfinite(delta).all() or not np.isfinite(event_s).all():
+        raise ValueError("Invalid planning displacement or parent event time")
+    # Eight future knots at 0.5 ... 4 s. Equidistant events use the earlier future knot.
+    nearest = np.abs(.5 * np.arange(1, 9) - event_s[:, None]).argmin(axis=1)
+    at_event = delta[np.arange(len(delta)), nearest]
+    for k, name in enumerate(planning.EVENTS):
+        match = kinds == k
+        stats[("planning", name, "distance_draws")] += int(match.sum())
+        stats[("planning", name, "ade_sum_m")] += float(delta[match].sum() / 8)
+        stats[("planning", name, "fde_sum_m")] += float(delta[match, -1].sum())
+        stats[("planning", name, "event_xy_sum_m")] += float(at_event[match].sum())
+
+
+def planning_event_report(counts, name):
+    metrics = {k: int(counts[("planning", name, k)]) for k in (
+        "draws", "trigger_goals", "trigger_scenes", "zero_draws", "duplicate_draws", "unique_positive_draws",
+        "recovered_goals", "recovered_scenes", "distance_draws")}
+    n = metrics["distance_draws"]
+    for output, total in (("mean_ade_to_parent_m", "ade_sum_m"), ("mean_fde_to_parent_m", "fde_sum_m"),
+                          ("mean_event_xy_to_parent_m", "event_xy_sum_m")):
+        metrics[output] = counts[("planning", name, total)] / n if n else None
+    return metrics
+
+
+def extend_unsafe_goals(args, scorer, old, scene, ego, goals, slots, terminal, score, token, group, round_id, stats,
+                        *, forks=None, original_poses=None):
     """Use the native sampler and labels; batch only additional work and leave the initial noise stream untouched."""
     safe4 = np.asarray(score["safe"]).reshape(-1, DRAWS)
     triggers = slots.reshape(-1, DRAWS)[~safe4.any(axis=1), 0] if group in RESCUE_GROUPS else []
@@ -322,24 +387,36 @@ def extend_unsafe_goals(args, scorer, old, scene, ego, goals, slots, terminal, s
     if not len(extra_slots):
         record_rescue(slots, score, extra_slots, {}, stats)
         return slots, terminal, score
-    noise = torch.cat([rescue_noise(args.seed, round_id, token, slot, RESCUE_DRAWS, goals.device, goals.dtype)
-                       for slot in triggers])
-    extra_terminals, extra_poses = [], []
-    for start in range(0, len(noise), 64):
-        rows = slice(start, start + 64)
-        ids = torch.as_tensor(extra_slots[rows], device=goals.device)
-        target, poses = sample_fixed_goals(old, scene, ego, goals.index_select(1, ids), noise[None, rows])
-        if not torch.isfinite(poses).all() or not torch.isfinite(target).all():
-            raise FloatingPointError(f"Nonfinite independent rollout for {token}")
-        extra_terminals.append(target[0].cpu())
-        extra_poses.append(poses[0].cpu())
-    poses = torch.cat(extra_poses).numpy()
+    meta = None
+    if getattr(args, "rescue_strategy", "independent") == "planning":
+        parent_rows = np.arange(len(slots)).reshape(-1, DRAWS)[~safe4.any(axis=1)]
+        extra_terminal, extra_poses, meta = planning.planning_branches(
+            old, scene, ego, goals, triggers, forks[parent_rows], terminal[parent_rows],
+            original_poses[parent_rows], score["first_failure_s"][parent_rows], args.seed, round_id, token)
+        extra_terminals = [extra_terminal.flatten(0, 1)]
+        poses = extra_poses.flatten(0, 1).numpy()
+    else:
+        noise = torch.cat([rescue_noise(args.seed, round_id, token, slot, RESCUE_DRAWS, goals.device, goals.dtype)
+                           for slot in triggers])
+        extra_terminals, extra_poses = [], []
+        for start in range(0, len(noise), 64):
+            rows = slice(start, start + 64)
+            ids = torch.as_tensor(extra_slots[rows], device=goals.device)
+            target, poses = sample_fixed_goals(old, scene, ego, goals.index_select(1, ids), noise[None, rows])
+            if not torch.isfinite(poses).all() or not torch.isfinite(target).all():
+                raise FloatingPointError(f"Nonfinite independent rollout for {token}")
+            extra_terminals.append(target[0].cpu())
+            extra_poses.append(poses[0].cpu())
+        poses = torch.cat(extra_poses).numpy()
     # Simulator/score metrics compare each candidate independently to the reference. Use bounded batches.
     chunks = [slice(j, j + 128) for j in range(0, len(extra_slots), 128)]
     extra_score_chunks = scorer.score([token] * len(chunks), [poses[s] for s in chunks],
                                       [goals[0].cpu().numpy()] * len(chunks), [extra_slots[s] for s in chunks])
     extra = {k: np.concatenate([s[k] for s in extra_score_chunks])
              for k in (*PACK_FIELDS, "plan_goal_error_m", "sim_goal_error_m")}
+    if meta is not None:
+        restore_planning_labels(extra, score, parent_rows, meta, stats)
+        record_planning_displacement(poses, original_poses, parent_rows, score["first_failure_s"], meta, stats)
     record_rescue(slots, score, extra_slots, extra, stats)
     stats.update(sum_plan_error=float(extra["plan_goal_error_m"].sum()),
                  sum_sim_error=float(extra["sim_goal_error_m"].sum()))
@@ -379,23 +456,28 @@ def collect(args, agent, old, scorer, index, shard, round_id, device, *, replay_
             slot_rng = random.Random(f"drivor-goal-nft-a/{args.seed}/{round_id}/goals/{token}")
             selected = sorted(slot_rng.sample(eligible.tolist(), min(caps[group], len(eligible))))
             slots = np.repeat(selected, DRAWS)
-            target_chunks, pose_chunks = [], []
+            target_chunks, pose_chunks, fork_chunks = [], [], []
             # Keep activations comparable to a native K=64 call, including when up to 256 draws are needed.
             for block in np.array_split(slots, math.ceil(len(slots) / 64)):
                 raw = goals[i:i+1].index_select(1, torch.as_tensor(block, device=device))
                 noise = torch.randn(1, len(block), 8, 4, device=device, dtype=goals.dtype)
-                target, poses = sample_fixed_goals(old, scene[i:i+1], ego[i:i+1], raw, noise)
+                if getattr(args, "rescue_strategy", "independent") == "planning" and group in RESCUE_GROUPS:
+                    target, poses, fork = planning.sample_with_fork(old, scene[i:i+1], ego[i:i+1], raw, noise)
+                    fork_chunks.append(fork[0].cpu())
+                else:
+                    target, poses = sample_fixed_goals(old, scene[i:i+1], ego[i:i+1], raw, noise)
                 if not torch.isfinite(poses).all() or not torch.isfinite(target).all():
                     raise FloatingPointError(f"Nonfinite rollout for {token}")
                 target_chunks.append(target[0].cpu())
                 pose_chunks.append(poses[0].cpu())
-            pending.append((i, slots, torch.cat(target_chunks), torch.cat(pose_chunks)))
+            pending.append((i, slots, torch.cat(target_chunks), torch.cat(pose_chunks),
+                            torch.cat(fork_chunks) if fork_chunks else None))
         if not pending:
             continue
-        scores = scorer.score([tokens[i] for i, *_ in pending], [p.numpy() for _, _, _, p in pending],
+        scores = scorer.score([tokens[i] for i, *_ in pending], [p.numpy() for _, _, _, p, _ in pending],
                               [goals_cpu[i].numpy() for i, *_ in pending], [slots for _, slots, *_ in pending])
         pairs = torch.triu_indices(DRAWS, DRAWS, offset=1)
-        for (i, slots, terminal, poses), score in zip(pending, scores, strict=True):
+        for (i, slots, terminal, poses, forks), score in zip(pending, scores, strict=True):
             record_positive_rejections(score, stats[batch[i][1]])
             record_long_goal_progress(score, stats[batch[i][1]])
             xy = poses[:, :, :2].reshape(-1, DRAWS, 8, 2)
@@ -409,7 +491,7 @@ def collect(args, agent, old, scorer, index, shard, round_id, device, *, replay_
             if getattr(args, "rescue_draws", 0):
                 slots, terminal, score = extend_unsafe_goals(
                     args, scorer, old, scene[i:i+1], ego[i:i+1], goals[i:i+1], slots, terminal, score,
-                    tokens[i], batch[i][1], round_id, stats[batch[i][1]],
+                    tokens[i], batch[i][1], round_id, stats[batch[i][1]], forks=forks, original_poses=poses,
                 )
             rows = pack_active_goals(scene[i].cpu(), ego[i].cpu(), goals_cpu[i], slots, terminal,
                                      score, stats[batch[i][1]])
@@ -580,7 +662,7 @@ def long_goal_progress_report(counts, scope):
     }
 
 
-def rescue_report(counts, divisor, winner_weight):
+def rescue_report(counts, divisor, winner_weight, strategy="independent"):
     # Values here are coefficients in the complete objective, including the 0.9 NFT mixture.
     def coefficient(key):
         return float((1. - winner_weight) * counts[("rescue", key)] / divisor)
@@ -590,7 +672,7 @@ def rescue_report(counts, divisor, winner_weight):
     return {
         "initial_four": {k: int(counts[("initial_four", k)]) for k in (
             "goals", "draws", "safe_draws", "positive_draws", "all_unsafe_goals", "active_goals", "active_scenes")},
-        "independent_rescue": {
+        f"{strategy}_rescue": {
             **{k: int(counts[("rescue", k)]) for k in
                ("trigger_goals", "trigger_scenes", "draws", "safe_draws", "positive_draws")},
             "prefix": {f"plus_{k}": {v: int(counts[("rescue", k, v)]) for v in
@@ -601,6 +683,11 @@ def rescue_report(counts, divisor, winner_weight):
             "all_extra_draws_objective_mass": positive + extra_negative,
             "all_recovered_goals_objective_mass": positive + initial_negative + extra_negative,
         },
+        **({"planning_events": {
+            **{k: int(counts[("planning", k)]) for k in ("zero_draws", "duplicate_draws", "unique_nonzero_draws",
+                                                         "unique_positive_draws", "goals_without_nonzero_direction")},
+            "by_parent_first_failure": {name: planning_event_report(counts, name) for name in planning.EVENTS},
+        }} if strategy == "planning" else {}),
         "final": {k: int(counts[k]) for k in ("sampled_goals", "draws", "safe_draws", "positive_draws",
                                              "all_unsafe_goals", "active_goals", "active_scenes")},
         "diagnostic_scope": "Pairwise distances, positive rejection diagnostics and long-goal histograms use the initial four draws. Top-level active counts, sampled quality and endpoint errors use all final draws.",
@@ -618,11 +705,11 @@ def check_rescue_counts(counts):
         raise RuntimeError("Initial/extended draw counts and recovered pair counts disagree")
 
 
-def report(counts, divisor, rescue_draws=0, winner_weight=0.):
+def report(counts, divisor, rescue_draws=0, winner_weight=0., rescue_strategy="independent"):
     def mean(key):
         return counts[key] / counts["draws"] if counts["draws"] else None
     return {
-        **(rescue_report(counts, divisor, winner_weight) if rescue_draws else {}),
+        **(rescue_report(counts, divisor, winner_weight, rescue_strategy) if rescue_draws else {}),
         **{key: int(counts[key]) for key in (
             "scenes", "terminal_passing_goals", "eligible_goals", "navigation_veto_goals", "sampled_goals", "draws", "safe_draws",
             "positive_draws", "all_unsafe_goals", "all_safe_goals", "mixed_no_positive_goals",
@@ -688,8 +775,15 @@ def train(args, cleanup):
     if args.rescue_draws:
         metadata.update(training_scheme="goal-nft-independent-rescue-v1", rescue_groups=list(RESCUE_GROUPS),
                         rescue_rng="drivor-independent-rescue-v1/seed/round/token/slot")
+        if args.rescue_strategy == "planning":
+            metadata.update(training_scheme="goal-nft-planning-rescue-v1", rescue_fork_step=planning.FORK_STEP,
+                            rescue_rng="drivor-planning-rescue-v1/seed/round/token/slot",
+                            rescue_lateral_m=list(planning.LATERAL_M), rescue_lag_s=list(planning.LAG_S),
+                            rescue_parent_policy="permuted_four_then_two_distinct_opposite_amplitude")
     else:
         metadata.pop("rescue_draws")
+    if args.rescue_strategy == "independent":
+        metadata.pop("rescue_strategy")
     output = args.output_dir.resolve()
     resume = args.resume_from.resolve() if args.resume_from else None
     if resume and resume.parent != output:
@@ -745,7 +839,7 @@ def train(args, cleanup):
         rng_states = gather_rng_states(device) if save else None
         with rank_zero_io(rank, world) as writer:
             if writer:
-                report_options = (divisor, args.rescue_draws, args.winner_replay_weight)
+                report_options = (divisor, args.rescue_draws, args.winner_replay_weight, args.rescue_strategy)
                 record = {"round": round_id, **report(total, *report_options), **metrics, "normalization_scenes": divisor,
                           "groups": {g: report(groups[g], *report_options) for g in GROUPS},
                           "rollout_seconds": rollout_seconds, "round_compute_seconds": time.monotonic() - start}
