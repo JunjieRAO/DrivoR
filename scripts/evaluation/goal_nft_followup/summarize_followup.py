@@ -112,11 +112,16 @@ def group_summary(args, root, ref, old, target, group, native):
     if (hist["membership_sha256"]!=new["membership_sha256"] or hist["baseline_ckpt"]!=new["baseline_ckpt"]
             or hist["target_ckpt"]!=old["checkpoint_sha256"] or new["target_ckpt"]!=target["checkpoint_sha256"]):
         raise ValueError("Per-goal comparisons use different baseline, fixed memberships or target checkpoint")
+    direct=paired_goal_stats(ref/"goal_groups"/label, gargs.output/label, hist, new, args, group)
+    return new["membership_sha256"],direct
+
+
+def paired_goal_stats(before_dir, after_dir, hist, new, args, group):
     sums=defaultdict(dict)
     keys=("token","log","baseline_safe64","group","winner","design","role","member_goals","winner_overlap")
     counts=defaultdict(int)
-    with gzip.open(ref/"goal_groups"/label/"per_scene.csv.gz","rt",newline="") as f0, \
-            gzip.open(gargs.output/label/"per_scene.csv.gz","rt",newline="") as f1:
+    with gzip.open(before_dir/"per_scene.csv.gz","rt",newline="") as f0, \
+            gzip.open(after_dir/"per_scene.csv.gz","rt",newline="") as f1:
         for a,b in zip(csv.DictReader(f0), csv.DictReader(f1),strict=True):
             if any(a[k]!=b[k] for k in keys):
                 raise ValueError(f"Unpaired scene or membership in goal metrics: {a['token']}")
@@ -150,7 +155,7 @@ def group_summary(args, root, ref, old, target, group, native):
                     if (value is None)!=(expected is None) or value is not None and not np.isclose(expected,value,rtol=0,atol=1e-9):
                         raise ValueError(f"Published {name} mean differs for {scope}/{design}/{role}/{key}")
         direct.setdefault(scope,{}).setdefault(design,{})[role]=stats
-    return new["membership_sha256"],direct
+    return direct
 
 
 def main():

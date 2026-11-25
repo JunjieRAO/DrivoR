@@ -1,0 +1,19 @@
+{
+  "label": "winner10_independent_rescue12",
+  "previous_evaluation": {
+    "path": "/mnt/workspace/roa7sgh/DrivoR/exp/ke/fm_goal_nft_winner_replay10_round100_20261125_234855/navtest_v1_paired",
+    "checkpoint_sha256": "443adc43129af7e7bd4795476e8f71ffb6667698237a8d62f1fc85614be06b00"
+  },
+  "expected_nft": {
+    "training_scheme": "goal-nft-independent-rescue-v1",
+    "rescue_draws": 12,
+    "rescue_groups": ["0", "1-4", "5-16"],
+    "rescue_rng": "drivor-independent-rescue-v1/seed/round/token/slot",
+    "winner_replay_weight": 0.1,
+    "winner_supervision": "native",
+    "draws_per_goal": 4,
+    "sampling_steps": 8,
+    "world_size": 4,
+    "trainable": "fm_generator.dit"
+  }
+}
