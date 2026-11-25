@@ -1,0 +1,12 @@
+{
+  "label": "winner10",
+  "expected_nft": {
+    "training_scheme": "goal-nft-winner-replay-v1",
+    "winner_replay_weight": 0.1,
+    "winner_supervision": "native",
+    "draws_per_goal": 4,
+    "sampling_steps": 8,
+    "world_size": 4,
+    "trainable": "fm_generator.dit"
+  }
+}
