@@ -20,6 +20,7 @@ import torch.distributed as dist
 from navsim.agents.drivoR.fm_goal_nft_model import (
     get_native_goals, goal_nft_loss, prepare_goal_generators, sample_fixed_goals,
 )
+from navsim.agents.drivoR import fm_goal_online_scorer as online_scoring
 from navsim.agents.drivoR.fm_goal_training_scorer import TrainingFMGoalNFTScorer
 from navsim.agents.drivoR.fm_goal_scene_sampling import scene_token_record, shuffled_scene_rounds
 from navsim.agents.drivoR import fm_goal_planning_rescue as planning
@@ -27,7 +28,7 @@ from navsim.agents.drivoR.fm_nft_checkpoint import (
     gather_rng_states, load_training_checkpoint, restore_training_checkpoint, training_state,
 )
 from navsim.agents.drivoR.fm_nft_runtime import (
-    NEGATIVE_EVENT_WINDOW_SECONDS, expert_poses_batch, load_agent, load_train_index, scene_inputs,
+    NEGATIVE_EVENT_WINDOW_SECONDS, expert_poses_batch, load_agent, load_train_index, scene_features_batch, scene_inputs,
 )
 from navsim.planning.script.run_training_drivor_fm1_nft import (
     atomic_output, lock_run_directory, make_checkpoint, prepare_resume_history,
@@ -58,6 +59,8 @@ def arguments():
     parser.add_argument("--resume-from", type=Path)
     parser.add_argument("--allow-partial-pools", action="store_true", help="Use a navtrain subset for a smoke test")
     parser.add_argument("--scene-quotas", type=int, nargs=4, default=[8, 24, 32, 64], metavar=("H0", "H1", "H2", "CONTROL"))
+    parser.add_argument("--online-scorer", action="store_true",
+                        help="Separately adapt the five scorer heads on one native draw per goal")
     parser.add_argument("--scene-sampling", choices=("independent", "shuffled_cycles"), default="independent",
                         help="Shuffle each bucket without replacement until it is exhausted")
     parser.add_argument("--goal-caps", type=int, nargs=4, default=[64, 32, 32, 16])
@@ -455,15 +458,25 @@ def extend_unsafe_goals(args, scorer, old, scene, ego, goals, slots, terminal, s
 
 
 @torch.no_grad()
-def collect(args, agent, old, scorer, index, shard, round_id, device, *, replay_batches=None, active_tokens=None):
+def collect(args, agent, old, scorer, index, shard, round_id, device, *, replay_batches=None, active_tokens=None, online_scorer=None):
     stats = {g: Counter() for g in GROUPS}
     caps = dict(zip(GROUPS, args.goal_caps))
     active_rows = []
     for start in range(0, len(shard), args.rollout_batch_size):
         batch = shard[start:start + args.rollout_batch_size]
         tokens = [token for token, _ in batch]
-        scene, ego = scene_inputs(agent, index, tokens, device)
+        if online_scorer is None:
+            scene, ego = scene_inputs(agent, index, tokens, device)
+        else:
+            features = scene_features_batch(agent, index, tokens, device)
+            scene = agent._drivor_model.encode_visual_scene(features)
+            history = features["ego_status"]
+            ego = history[:, -1]
         goals = get_native_goals(old, scene, ego)
+        if online_scorer is not None:
+            # Stage-1 goals are frozen and identical in current and old. The scorer uses the
+            # current DiT before this round's update, including every goal before NFT filtering.
+            online_scorer.accumulate(batch, scene, history, goals, scorer, args.seed, round_id)
         goals_cpu = goals.cpu()
         if replay_batches is not None:
             # Replay covers every scheduled scene, even when screening or the mixed-pair test yields none.
@@ -875,6 +888,13 @@ def train(args, cleanup):
         if len(set(hashes)) != 1:
             raise ValueError("Ranks loaded different frozen training pools")
     metadata = {k: str(v.resolve()) if isinstance(v, Path) else v for k, v in vars(args).items()}
+    adapt_scorer = getattr(args, "online_scorer", False)
+    if adapt_scorer:
+        metadata.update(scorer_lr=online_scoring.SCORER_LR, scorer_ema_decay=online_scoring.EMA_DECAY,
+                        scorer_candidates=64, scorer_pair_weight=0., scorer_bank_source="current_pre_update",
+                        scorer_rng=online_scoring.RNG_NAMESPACE, scorer_heads=list(online_scoring.HEADS))
+    else:
+        metadata.pop("online_scorer", None)
     shuffled_cycles = getattr(args, "scene_sampling", "independent") == "shuffled_cycles"
     if not shuffled_cycles:
         metadata.pop("scene_sampling", None)
@@ -930,6 +950,7 @@ def train(args, cleanup):
     native_source = resume or args.base_checkpoint
     agent = load_agent(args.agent_config, native_source, device)
     current, old = prepare_goal_generators(agent)
+    online_scorer = online_scoring.OnlineScorer(agent) if adapt_scorer else None
     optimizer = torch.optim.AdamW(current.dit.parameters(), lr=args.lr, weight_decay=0.)
     scorer = TrainingFMGoalNFTScorer(args.metric_cache, args.reward_workers)
     if rank == 0:
@@ -938,6 +959,8 @@ def train(args, cleanup):
     cleanup.callback(scorer.close)
     if checkpoint is not None:
         restore_training_checkpoint(checkpoint, current, old, optimizer, device, rank)
+        if online_scorer is not None:
+            online_scorer.restore(checkpoint["online_scorer_state"], completed)
         del checkpoint
     with rank_zero_io(rank, world) as writer:
         if writer:
@@ -955,8 +978,10 @@ def train(args, cleanup):
         torch.manual_seed(args.seed + 100003 * round_id + rank)
         replay_batches = [] if args.winner_replay_weight else None
         active_tokens = [] if shuffled_cycles else None
+        if online_scorer is not None:
+            online_scorer.start_round(GROUPS, len(selected))
         rows, local = collect(args, agent, old, scorer, index, selected[rank::world], round_id, device,
-                              replay_batches=replay_batches, active_tokens=active_tokens)
+                              replay_batches=replay_batches, active_tokens=active_tokens, online_scorer=online_scorer)
         groups, total = merge_stats(local, world)
         if shuffled_cycles:
             rank_active = [active_tokens]
@@ -980,6 +1005,8 @@ def train(args, cleanup):
         metrics = optimize(args, current, old, optimizer, rows, active, world, device, replay_batches=replay_batches,
                            scene_count=len(selected), round_id=round_id, rank=rank,
                            diagnose_gradients=(round_id==1 or save))
+        if online_scorer is not None:
+            metrics["online_scorer"] = online_scorer.finish_round(world, device, sum_gradients, merge_stats)
         rng_states = gather_rng_states(device) if save else None
         with rank_zero_io(rank, world) as writer:
             if writer:
@@ -999,6 +1026,10 @@ def train(args, cleanup):
                     epoch = (round_id - 1) // nominal_rounds_per_epoch
                     payload = make_checkpoint(native_source, current, round_id, epoch, metadata)
                     payload["nft_training_state"] = training_state(old, optimizer, rng_states)
+                    if online_scorer is not None:
+                        state = online_scorer.checkpoint(round_id)
+                        payload["online_scorer_state"] = state
+                        save_checkpoint(output / f"scorer_round_{round_id:03d}.pt", state)
                     save_checkpoint(output / f"round_{round_id:03d}.ckpt", payload)
                     del payload
                 print(line, flush=True)

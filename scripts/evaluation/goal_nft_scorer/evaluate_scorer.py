@@ -33,17 +33,17 @@ def array_digest(array):
     return hashlib.sha256(np.ascontiguousarray(array).view(np.uint8)).hexdigest()
 
 
-def banking():
-    e4=E4_TRAIN/"navtest_v1_paired"
-    manifest_path=e4/"round_100/manifest.json"
+def banking(train_dir=E4_TRAIN, checkpoint_sha=E4_SHA):
+    bank=train_dir/"navtest_v1_paired"
+    manifest_path=bank/"round_100/manifest.json"
     m=read(manifest_path)
-    summary=read(e4/"summary.json")
-    groups=read(e4/"goal_groups/round_100/summary.json")
-    if (m["checkpoint_sha256"]!=E4_SHA or summary["checkpoint_sha256"]!=E4_SHA or groups["target_ckpt"]!=E4_SHA
+    summary=read(bank/"summary.json")
+    groups=read(bank/"goal_groups/round_100/summary.json")
+    if (m["checkpoint_sha256"]!=checkpoint_sha or summary["checkpoint_sha256"]!=checkpoint_sha or groups["target_ckpt"]!=checkpoint_sha
             or m["n_scenes"]!=OFFICIAL_SIZE or m["batch_size"]!=4 or m["schema"]!="paired-goal-nft-navtest-v3"
             or groups["membership_sha256"]!=summary["membership_sha256"] or summary["scenes"]!=OFFICIAL_SIZE):
-        raise ValueError("Unexpected E4 archive, goal groups or deployment summary")
-    return e4,m,summary
+        raise ValueError("Unexpected proposal archive, goal groups or deployment summary")
+    return bank,m,summary
 
 
 def frozen_architecture(source, checkpoint, step, contract, config):
@@ -75,11 +75,11 @@ def frozen_architecture(source, checkpoint, step, contract, config):
     return changed,{k:meta[k] for k in contract["expected_nft"]}
 
 
-def load_bank_input(root, token, ar, noise, loc, identity, feature_id):
+def load_bank_input(root, token, ar, noise, loc, identity, feature_id, checkpoint_sha=E4_SHA):
     path,row=loc[token]
     file=root/"round_100/scenes"/(token+".npz")
     with np.load(file,allow_pickle=False) as z:
-        if (str(z["token"])!=token or int(z["round"])!=100 or str(z["checkpoint_sha256"])!=E4_SHA
+        if (str(z["token"])!=token or int(z["round"])!=100 or str(z["checkpoint_sha256"])!=checkpoint_sha
                 or str(z["identity"])!=identity or str(z["feature_identity"])!=feature_id
                 or int(z["capture_row"])!=row or int(z["capture_rank"])!=int(path.parent.name.split("_")[-1])
                 or int(z["capture_batch"])!=int(path.stem.split("_")[-1]) or str(z["noise_sha256"][0])!=array_digest(noise)):

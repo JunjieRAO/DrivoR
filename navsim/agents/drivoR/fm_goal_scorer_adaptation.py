@@ -38,6 +38,21 @@ def stable_rank(pred_logit):
     return log_nc + log_dac + torch.logsumexp(terms + weights, dim=0)
 
 
+def component_losses(logits, labels, shape):
+    """Native five-head BCE, averaged within each scene's deployment slots."""
+    bces = {}
+    for key, label in HEADS.items():
+        logit = logits[key]
+        if logit.shape != shape or not torch.isfinite(logit).all():
+            raise ValueError(f"Invalid output head {key}")
+        target = labels[label]
+        if target.shape != shape or not torch.isfinite(target).all() or ((target < 0) | (target > 1)).any():
+            raise ValueError(f"Invalid official {label} label")
+        target = (labels[label] == 1) if label == "nc" else labels[label]
+        bces[label] = F.binary_cross_entropy_with_logits(logit,target.to(logit),reduction="none").mean(1)
+    return bces
+
+
 def adaptation_loss(output, labels, pair_weight=.25):
     """Return the sum of per-scene objectives. The caller divides by the global scene count."""
     logits, native_rank = output["pred_logit"], output["pdm_score"].detach()
@@ -61,13 +76,7 @@ def adaptation_loss(output, labels, pair_weight=.25):
     pairs = better.sum(1)
     rank = stable_rank(logits)
     pair = F.softplus(rank.gather(1,chosen)-rank).masked_fill(~better,0.).sum(1) / pairs.clamp_min(1)
-    bces = {}
-    for key, label in HEADS.items():
-        logit = logits[key]
-        if logit.shape != native_rank.shape or not torch.isfinite(logit).all():
-            raise ValueError(f"Invalid output head {key}")
-        target = (labels[label] == 1) if label == "nc" else labels[label]
-        bces[label] = F.binary_cross_entropy_with_logits(logit,target.to(logit),reduction="none").mean(1)
+    bces = component_losses(logits, labels, native_rank.shape)
     component = torch.stack(tuple(bces.values())).mean(0)
     total = component + pair_weight*pair
     stats = {"scenes": len(pairs), "selected_unsafe": chosen_unsafe.sum(), "selected_safe": (~chosen_unsafe).sum(),
