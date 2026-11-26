@@ -54,10 +54,15 @@ def _normalized_mse(prediction, target, component_weights=None):
 
 
 def nft_loss(current_gen, old_gen, scene_features, ego_status, terminal, weights, beta=1.0,
-             candidate_multipliers=None, component_weights=None, *, source_goals=None):
+             candidate_multipliers=None, component_weights=None, *, source_goals=None,
+             positive_endpoint_weight=0.):
     """Train on one encoded rollout [T,4] and one positive probability per row."""
     if not math.isfinite(beta) or beta <= 0:
         raise ValueError("NFT beta must be positive and finite")
+    if not math.isfinite(positive_endpoint_weight) or positive_endpoint_weight < 0:
+        raise ValueError("Positive endpoint weight must be finite and nonnegative")
+    if positive_endpoint_weight and source_goals is None:
+        raise ValueError("The positive endpoint loss requires recorded physical source goals")
     if terminal.ndim != 3 or terminal.shape[1:] != (current_gen.num_poses, 4):
         raise ValueError("Expected encoded FM1 terminal states [N,T,4]")
     count = terminal.shape[0]
@@ -120,11 +125,27 @@ def nft_loss(current_gen, old_gen, scene_features, ego_status, terminal, weights
     negative = _normalized_mse(anchor - beta * delta, target, component_weights)
     candidate_loss = r * positive + (1 - r) * negative
     if candidate_multipliers is not None:
-        candidate_loss = candidate_loss * candidate_multipliers.detach().to(candidate_loss)
+        multipliers = candidate_multipliers.detach().to(candidate_loss)
+        candidate_loss = candidate_loss * multipliers
     loss = candidate_loss.mean() / beta
-    return loss, {
+    logs = {
         "nft_loss": loss.detach(),
         "positive_loss": positive.detach().mean(),
         "negative_loss": negative.detach().mean(),
         "old_deviation_mse": delta.detach().square().mean(),
     }
+    if positive_endpoint_weight:
+        # The auxiliary target is the sampled goal in physical metres. Decode the current
+        # clean prediction directly so this term is independent of the virtual NFT branches.
+        final_xy = current_gen.integrate_positions(prediction, cur_origin)[:, -1]
+        distance_m = torch.linalg.vector_norm(final_xy - goals[:, :2], dim=-1)
+        row_penalty = ((distance_m - 0.20).clamp_min(0.) / 0.50).square()
+        positive_rows = r == 1.
+        endpoint_terms = torch.where(positive_rows, row_penalty, 0.)
+        if candidate_multipliers is not None:
+            endpoint_terms = endpoint_terms * multipliers
+        endpoint_loss = endpoint_terms.mean()
+        logs.update(endpoint_loss=endpoint_loss.detach(), endpoint_positive_count=positive_rows.sum(),
+                    endpoint_active_rows=positive_rows & (distance_m.detach() > 0.20))
+        loss = loss + positive_endpoint_weight * endpoint_loss
+    return loss, logs

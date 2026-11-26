@@ -8,7 +8,7 @@ if (( $# < 2 )) && [[ "$mode" == road_round_event_all_fast ]]; then
 fi
 
 usage() {
-  printf 'Usage: bash %s [goal_a|goal_a_replay|goal_b_independent|goal_b_planning|goal_b_planning_fork7|goal_b_random_fork7|road_round_event_all_fast|road_round_event_fast|road_round_event|road_round|road_repair|scheme_b|expert_safety25|expert_rare16|expert_rare4|expert_rare|expert|control] [round100|round250|round400|round665|epoch1] [resume_checkpoint]\n' "${BASH_SOURCE[0]}" >&2
+  printf 'Usage: bash %s [goal_a|goal_a_replay|goal_b_independent|goal_b_planning|goal_b_planning_fork7|goal_b_random_fork7|goal_b_endpoint|goal_b_endpoint_winner_distance|road_round_event_all_fast|road_round_event_fast|road_round_event|road_round|road_repair|scheme_b|expert_safety25|expert_rare16|expert_rare4|expert_rare|expert|control] [round100|round250|round400|round665|epoch1] [resume_checkpoint]\n' "${BASH_SOURCE[0]}" >&2
 }
 if (( $# > 3 )); then usage; exit 2; fi
 
@@ -24,7 +24,7 @@ cd "$(dirname "$launcher")/.."
 
 entry_args=()
 case "$mode" in
-  goal_a|goal_a_replay|goal_b_independent|goal_b_planning|goal_b_planning_fork7|goal_b_random_fork7) goal_training=1 ;;
+  goal_a|goal_a_replay|goal_b_independent|goal_b_planning|goal_b_planning_fork7|goal_b_random_fork7|goal_b_endpoint|goal_b_endpoint_winner_distance) goal_training=1 ;;
   *) goal_training=0 ;;
 esac
 if (( goal_training )); then
@@ -40,7 +40,18 @@ if (( goal_training )); then
     goal_b_independent) experiment+="_independent12"; objective+=(--rescue-draws 12) ;;
     goal_b_planning) experiment+="_planning12"; objective+=(--rescue-draws 12 --rescue-strategy planning) ;;
     goal_b_planning_fork7) experiment+="_planning12_fork7"; objective+=(--rescue-draws 12 --rescue-strategy planning --rescue-fork-step 7) ;;
-    goal_b_random_fork7) experiment+="_random12_fork7"; objective+=(--rescue-draws 12 --rescue-strategy random --rescue-fork-step 7) ;;
+    goal_b_random_fork7|goal_b_endpoint|goal_b_endpoint_winner_distance)
+      experiment+="_random12_fork7"
+      objective+=(--rescue-draws 12 --rescue-strategy random --rescue-fork-step 7)
+      if [[ "$mode" != goal_b_random_fork7 ]]; then
+        experiment+="_endpoint001"
+        objective+=(--positive-endpoint-weight 0.01)
+      fi
+      if [[ "$mode" == goal_b_endpoint_winner_distance ]]; then
+        experiment+="_winner_distance"
+        objective+=(--winner-distance-weighting linear_1m_2m)
+      fi
+      ;;
   esac
 elif [[ "$mode" == road_round || "$mode" == road_round_event || "$mode" == road_round_event_fast || "$mode" == road_round_event_all_fast ]]; then
   experiment="fm1_nft_k64_road_round_4s_pos20_6_1_type1_2_1_xp_pdms_discount"

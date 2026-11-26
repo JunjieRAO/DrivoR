@@ -61,6 +61,10 @@ def arguments():
     parser.add_argument("--active-floor", type=int, default=32)
     parser.add_argument("--winner-replay-weight", type=float, default=0.,
                         help="Mix native winner supervised replay over every scheduled scene into experiment A")
+    parser.add_argument("--positive-endpoint-weight", type=float, default=0.,
+                        help="Endpoint dead-zone penalty on positive NFT rows")
+    parser.add_argument("--winner-distance-weighting", choices=("none", "linear_1m_2m"), default="none",
+                        help="Weight winner replay by its physical XY distance to the expert endpoint")
     parser.add_argument("--rescue-draws", type=int, choices=(0, RESCUE_DRAWS), default=0,
                         help="Extra independent draws per selected four-unsafe goal in the three difficult buckets")
     parser.add_argument("--rescue-strategy", choices=("independent", "planning", "random"), default="independent")
@@ -88,6 +92,10 @@ def arguments():
         parser.error("Expected nonnegative workers and EMA decay in [0,1)")
     if not 0 <= args.winner_replay_weight <= 1:
         parser.error("--winner-replay-weight must be in [0,1]")
+    if not math.isfinite(args.positive_endpoint_weight) or args.positive_endpoint_weight < 0:
+        parser.error("--positive-endpoint-weight must be finite and nonnegative")
+    if args.winner_distance_weighting != "none" and not args.winner_replay_weight:
+        parser.error("--winner-distance-weighting requires positive --winner-replay-weight")
     if args.rescue_strategy in ("planning", "random") and not args.rescue_draws:
         parser.error("A paired branch strategy requires --rescue-draws 12")
     if args.rescue_strategy == "independent" and args.rescue_fork_step != planning.FORK_STEP:
@@ -457,7 +465,10 @@ def collect(args, agent, old, scorer, index, shard, round_id, device, *, replay_
         if replay_batches is not None:
             # Replay covers every scheduled scene, even when screening or the mixed-pair test yields none.
             expert = expert_poses_batch(index, tokens)
-            replay_batches.append((scene.cpu(), ego.cpu(), expert))
+            replay = (scene.cpu(), ego.cpu(), expert)
+            if getattr(args, "positive_endpoint_weight", 0.) or getattr(args, "winner_distance_weighting", "none") != "none":
+                replay += (torch.tensor([GROUPS.index(group) for _, group in batch]),)
+            replay_batches.append(replay)
         checks = scorer.screen(tokens, goals_cpu.numpy(), ego[:, -4:].cpu().numpy())
         pending = []
         for i, ((token, group), check) in enumerate(zip(batch, checks, strict=True)):
@@ -551,7 +562,7 @@ def sum_gradients(parameters, device):
         offset += param.numel()
 
 
-def backward_winner_replay(args, current, batches, scene_count, device, round_id, rank):
+def backward_winner_replay(args, current, batches, scene_count, device, round_id, rank, *, group_stats=None):
     sums = torch.zeros(3, dtype=torch.float64, device=device)
     if not batches:
         return sums
@@ -566,12 +577,29 @@ def backward_winner_replay(args, current, batches, scene_count, device, round_id
         else:
             torch.set_rng_state(private_state)
         # Keep the same frozen scene features and batch shape that yielded the round's original goals.
-        for scene, ego, expert in batches:
+        for batch in batches:
+            scene, ego, expert = batch[:3]
             for start in range(0, len(expert), args.minibatch_size):
                 sl = slice(start, start + args.minibatch_size)
                 count = len(expert[sl])
-                native = current.compute_losses(scene[sl].to(device), ego[sl].to(device), expert[sl].to(device))
+                inputs = scene[sl].to(device), ego[sl].to(device), expert[sl].to(device)
+                native = current.compute_losses(*inputs, return_per_scene=True) if group_stats is not None else current.compute_losses(*inputs)
                 fm, traj = native["fm_loss"], native["trajectory_loss"]
+                if group_stats is not None:
+                    heading = native["winner_heading_error_deg"].detach()
+                    distance = native["winner_distance_m"].detach()
+                    if not (torch.isfinite(heading).all() and torch.isfinite(distance).all()):
+                        raise FloatingPointError("Nonfinite winner distance or heading for replay")
+                    ones = torch.ones_like(distance)
+                    q = ones
+                    if args.winner_distance_weighting == "linear_1m_2m":
+                        q = (2. - distance).clamp(0., 1.)
+                        fm = (q * native["fm_loss_per_scene"]).mean()
+                        traj = (q * native["trajectory_loss_per_scene"]).mean()
+                    group_stats.index_add_(0, batch[3][sl].to(device), torch.stack((
+                        ones, q, distance, heading, (heading > 8).float(), (heading > 15).float(),
+                        (q > 0).float(), (distance <= 1).float(),
+                    ), dim=1).double())
                 loss = fm + current.traj_loss_weight * traj
                 (loss * (args.winner_replay_weight * count / scene_count)).backward()
                 sums[:2] += torch.stack((fm.detach(), traj.detach())).double() * count
@@ -587,6 +615,10 @@ def gradient_vector(parameters):
 def optimize(args, current, old, optimizer, rows, active_scenes, world, device, *,
              replay_batches=None, scene_count=0, round_id=0, rank=0, diagnose_gradients=False):
     metrics = ("nft_loss", "positive_loss", "negative_loss", "old_deviation_mse")
+    endpoint_weight = getattr(args, "positive_endpoint_weight", 0.)
+    distance_weighting = getattr(args, "winner_distance_weighting", "none") != "none"
+    if endpoint_weight:
+        metrics += ("endpoint_loss",)
     info = dict.fromkeys(metrics, 0.)
     info.update(optimizer_steps=0, grad_norm=0.)
     optimizer.zero_grad(set_to_none=True)
@@ -597,6 +629,9 @@ def optimize(args, current, old, optimizer, rows, active_scenes, world, device, 
         return info
     divisor = max(args.active_floor, active_scenes)
     totals = torch.zeros(len(metrics) + 1, device=device, dtype=torch.float64)
+    if endpoint_weight:
+        endpoint_counts = torch.zeros(3, device=device, dtype=torch.long)
+        endpoint_scenes = torch.zeros(len(rows.scene) if rows is not None else 0, dtype=torch.bool, device=device)
     if rows is not None:
         for ix in torch.randperm(len(rows.rewards)).split(args.minibatch_size):
             scene_ids = rows.source[ix]
@@ -606,26 +641,70 @@ def optimize(args, current, old, optimizer, rows, active_scenes, world, device, 
                 current, old, rows.scene[scene_ids].to(device), rows.ego[scene_ids].to(device), source_goals.to(device),
                 rows.terminals[ix].to(device), rows.rewards[ix].to(device), beta=args.beta,
                 candidate_multipliers=rows.weights[ix].to(device), component_weights=rows.masks[ix].to(device),
+                **({"positive_endpoint_weight": endpoint_weight} if endpoint_weight else {}),
             )
+            if endpoint_weight:
+                outside = logs["endpoint_active_rows"]
+                endpoint_counts[0] += logs["endpoint_positive_count"]
+                endpoint_counts[1] += outside.sum()
+                endpoint_scenes[scene_ids.to(device)[outside]] = True
             weighted = loss * (len(ix) / divisor)
             (weighted * (1.-alpha) if alpha else weighted).backward()
             totals[:-1] += torch.stack([logs[key].detach().double() for key in metrics]) * len(ix)
             totals[-1] += len(ix)
     parameters = [p for p in current.dit.parameters() if p.requires_grad]
     nft_gradient = None
+    replay_denominator = scene_count
     if alpha:
         if diagnose_gradients:
             nft_gradient = gradient_vector(parameters)
             if world > 1:
                 dist.all_reduce(nft_gradient, op=dist.ReduceOp.SUM)
-        replay_sums = backward_winner_replay(args, current, replay_batches, scene_count, device, round_id, rank)
+        # The same native forward supplies both per-scene losses and q. Isolate
+        # the replay gradient so its global normalization cannot rescale NFT.
+        if distance_weighting:
+            nft_grads = [p.grad for p in parameters]
+            for p in parameters:
+                p.grad = None
+        group_stats = torch.zeros((len(GROUPS), 8), dtype=torch.float64, device=device) if endpoint_weight or distance_weighting else None
+        replay_sums = backward_winner_replay(args, current, replay_batches, scene_count, device, round_id, rank,
+                                             group_stats=group_stats)
         if world > 1:
             dist.all_reduce(replay_sums, op=dist.ReduceOp.SUM)
+            if group_stats is not None:
+                dist.all_reduce(group_stats, op=dist.ReduceOp.SUM)
         if int(replay_sums[2]) != scene_count:
             raise RuntimeError(f"Expected {scene_count} SFT scenes across ranks, got {int(replay_sums[2])}")
+        if group_stats is not None:
+            if int(group_stats[:, 0].sum().item()) != scene_count:
+                raise RuntimeError("Winner replay group count does not match the scheduled round")
+            replay_denominator = group_stats[:, 1].sum().item()
+            info["winner_replay_q_sum"] = replay_denominator
+            info["winner_replay_groups"] = {
+                group: dict(scenes=int(n), scenes_q_positive=int(positive), distance_le_1m_scenes=int(near),
+                            q_sum=q, weight_before=alpha * n / scene_count,
+                            weight_after=alpha * q / replay_denominator if replay_denominator else 0.,
+                            mean_distance_m=d / n if n else None, mean_heading_error_deg=h / n if n else None,
+                            heading_le_8_deg=int(n - over8), heading_8_to_15_deg=int(over8 - over15),
+                            heading_gt_15_deg=int(over15))
+                for group, (n, q, d, h, over8, over15, positive, near) in zip(GROUPS, group_stats.tolist())
+            }
+        if distance_weighting:
+            for p, nft_grad in zip(parameters, nft_grads):
+                if p.grad is None or not replay_denominator:
+                    p.grad = nft_grad
+                else:
+                    p.grad.mul_(scene_count / replay_denominator)
+                    if nft_grad is not None:
+                        p.grad.add_(nft_grad)
+            del nft_grads
+    if endpoint_weight:
+        endpoint_counts[2] = endpoint_scenes.sum()
     if world > 1:
         sum_gradients(parameters, device)
         dist.all_reduce(totals, op=dist.ReduceOp.SUM)
+        if endpoint_weight:
+            dist.all_reduce(endpoint_counts, op=dist.ReduceOp.SUM)
     if nft_gradient is not None:
         replay_gradient = gradient_vector(parameters).sub_(nft_gradient)
         nft_norm, replay_norm = nft_gradient.norm().item(), replay_gradient.norm().item()
@@ -633,20 +712,31 @@ def optimize(args, current, old, optimizer, rows, active_scenes, world, device, 
         info.update(weighted_nft_grad_norm=nft_norm, weighted_sft_grad_norm=replay_norm, nft_sft_grad_cosine=cosine)
         del nft_gradient, replay_gradient
     grad_norm = torch.nn.utils.clip_grad_norm_(parameters, args.max_grad_norm, error_if_nonfinite=True).item()
-    optimizer.step()
-    update_old(old.dit, current.dit, args.ema_decay)
+    step = bool((active_scenes and alpha < 1.) or (alpha and replay_denominator))
+    if step:
+        optimizer.step()
+        update_old(old.dit, current.dit, args.ema_decay)
     count = totals[-1].item()
     if active_scenes and count <= 0:
         raise RuntimeError("Active scenes reported but no training rows were materialized")
     if count:
         info.update(zip(metrics, (totals[:-1] / count).tolist()))
-    info.update(nft_loss=totals[0].item() / divisor, optimizer_steps=1, grad_norm=grad_norm)
+    info.update(nft_loss=totals[0].item() / divisor, optimizer_steps=int(step), grad_norm=grad_norm)
+    weighted_endpoint = 0.
+    if endpoint_weight:
+        raw_endpoint = totals[metrics.index("endpoint_loss")].item() / divisor
+        weighted_endpoint = (1.-alpha) * endpoint_weight * raw_endpoint
+        positives, outside_rows, outside_scenes = endpoint_counts.tolist()
+        info.update(endpoint_loss=raw_endpoint, positive_endpoint_weight=endpoint_weight,
+                    endpoint_positive_rows=positives, endpoint_outside_deadzone_rows=outside_rows,
+                    endpoint_positive_scenes=active_scenes, endpoint_outside_deadzone_scenes=outside_scenes,
+                    weighted_endpoint_loss=weighted_endpoint, optimization_loss=info["nft_loss"] + weighted_endpoint)
     if alpha:
-        fm, traj = (replay_sums[:2] / scene_count).tolist()
+        fm, traj = (replay_sums[:2] / replay_denominator).tolist() if replay_denominator else (0., 0.)
         sft = fm + current.traj_loss_weight * traj
         weighted_nft = (1.-alpha)*info["nft_loss"]
         weighted_sft = alpha*sft
-        combined = weighted_nft + weighted_sft
+        combined = weighted_nft + weighted_endpoint + weighted_sft
         info.update(winner_replay_scenes=scene_count, winner_replay_weight=alpha,
                     winner_sft_fm_loss=fm, winner_sft_trajectory_loss=traj,
                     winner_sft_trajectory_weight=current.traj_loss_weight, winner_sft_loss=sft,
@@ -780,6 +870,10 @@ def train(args, cleanup):
         if len(set(hashes)) != 1:
             raise ValueError("Ranks loaded different frozen training pools")
     metadata = {k: str(v.resolve()) if isinstance(v, Path) else v for k, v in vars(args).items()}
+    if not args.positive_endpoint_weight and args.winner_distance_weighting == "none":
+        # Preserve the identity of existing configs and resumable checkpoints.
+        metadata.pop("positive_endpoint_weight")
+        metadata.pop("winner_distance_weighting")
     # The native checkpoint needs an epoch index; stratified rounds sample with replacement across rounds.
     nominal_rounds_per_epoch = math.ceil(sum(len(p) for p in pools.values()) / sum(args.scene_quotas))
     metadata.update(training_scheme="goal-nft-experiment-a-v1", rounds_per_epoch=nominal_rounds_per_epoch,

@@ -36,8 +36,9 @@ def sample_fixed_goals(generator, scene_features, ego_status, raw_goals, noise):
 
 
 def goal_nft_loss(current, old, scene_features, ego_status, raw_goals, terminal, rewards,
-                  beta=1.0, candidate_multipliers=None, component_weights=None):
+                  beta=1.0, candidate_multipliers=None, component_weights=None, *, positive_endpoint_weight=0.):
     """Each encoded rollout keeps its true source goal in both branches of DiffusionNFT."""
     return nft_loss(current, old, scene_features, _latest_ego(ego_status), terminal, rewards,
                     beta=beta, candidate_multipliers=candidate_multipliers,
-                    component_weights=component_weights, source_goals=raw_goals)
+                    component_weights=component_weights, source_goals=raw_goals,
+                    positive_endpoint_weight=positive_endpoint_weight)

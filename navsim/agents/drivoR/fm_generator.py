@@ -284,7 +284,7 @@ class FlowMatchingGenerator(nn.Module):
         noisy_data = (1.0 - scale) * clean_data + scale * noise
         return noisy_data, sigma
 
-    def compute_losses(self, scene_features, ego_status, trajectory):
+    def compute_losses(self, scene_features, ego_status, trajectory, *, return_per_scene=False):
         condition, ego_cond, pred_goals, initial_state = self.conditioning_inputs(scene_features, ego_status)
         gt_goal_pose = trajectory[:, -1].float()
         winner, goal_loss = self._select_winner_and_goal_loss(pred_goals, initial_state, gt_goal_pose)
@@ -298,10 +298,19 @@ class FlowMatchingGenerator(nn.Module):
         prediction = self.predict_data(noisy_data, sigma, condition, ego_cond, winner_goal, initial_state)
 
         fm_loss = F.mse_loss(prediction.float(), clean_data)
-        trajectory_loss = F.l1_loss(
-            self.integrate_positions(prediction, initial_state), trajectory[..., :2].float()
-        )
-        return {"fm_loss": fm_loss, "trajectory_loss": trajectory_loss, "goal_loss": goal_loss}
+        positions = self.integrate_positions(prediction, initial_state)
+        trajectory_loss = F.l1_loss(positions, trajectory[..., :2].float())
+        losses = {"fm_loss": fm_loss, "trajectory_loss": trajectory_loss, "goal_loss": goal_loss}
+        if return_per_scene:
+            losses["fm_loss_per_scene"] = (prediction.float() - clean_data).square().mean(dim=(1, 2))
+            losses["trajectory_loss_per_scene"] = (positions - trajectory[..., :2].float()).abs().mean(dim=(1, 2))
+            with torch.no_grad():
+                losses["winner_distance_m"] = (winner_goal[:, :2].float() - gt_goal_pose[:, :2]).norm(dim=-1)
+                heading = winner_goal[:, 2:].float()
+                heading = torch.where(heading.norm(dim=-1, keepdim=True) > 1e-6, heading, initial_state[:, 2:])
+                error = torch.atan2(heading[:, 1], heading[:, 0]) - gt_goal_pose[:, 2]
+                losses["winner_heading_error_deg"] = torch.rad2deg(torch.atan2(error.sin(), error.cos()).abs())
+        return losses
 
     @torch.no_grad()
     def sample(self, scene_features, ego_status, noise=None):
