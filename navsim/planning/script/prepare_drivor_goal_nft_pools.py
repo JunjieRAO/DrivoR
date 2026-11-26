@@ -21,6 +21,10 @@ from navsim.agents.drivoR.fm_nft_runtime import load_agent, load_train_index, sc
 
 FIELDS = ("token", "group", "baseline_safe", "passing_goals", "eligible_goals")
 PART_SIZE = 64
+# E7/E8 only added optional per-scene training diagnostics to compute_losses.
+# These exact revisions have identical inference code, which produced the pool.
+E5_GENERATOR_SHA256 = "7c52cd08c90502f3e4010b846866aa75e72a43be487b7b7e1af9b296d27d7c88"
+ENDPOINT_REPLAY_GENERATOR_SHA256 = "28b8704d8dca1c7b1ce0c9324173895a81a75757ccd67918766b6f032d901147"
 
 
 def digest(path):
@@ -43,6 +47,14 @@ def atomic_csv(path, rows):
         writer.writeheader()
         writer.writerows(rows)
     os.replace(f.name, path)
+
+
+def matches_saved_manifest(saved, identity, tokens):
+    previous = saved["identity"]
+    if (previous.get("generator_sha256") == E5_GENERATOR_SHA256
+            and identity.get("generator_sha256") == ENDPOINT_REPLAY_GENERATOR_SHA256):
+        previous = {**previous, "generator_sha256": ENDPOINT_REPLAY_GENERATOR_SHA256}
+    return previous == identity and saved["tokens"] == tokens
 
 
 def make_manifest(args):
@@ -87,7 +99,7 @@ def make_manifest(args):
     path = args.output / "manifest.json"
     if path.exists():
         old = json.loads(path.read_text())
-        if old["identity"] != identity or old["tokens"] != tokens:
+        if not matches_saved_manifest(old, identity, tokens):
             raise ValueError(f"Incompatible saved pools at {args.output}. Select a different GOAL_POOL_DIR.")
         if (args.output / "pools.csv").exists():
             read_rows(args.output / "pools.csv", tokens)
