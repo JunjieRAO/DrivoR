@@ -1,0 +1,32 @@
+{
+  "label": "adaptive20_fork7_current_online",
+  "deployment_scorer": "online",
+  "expected_nft": {
+    "training_scheme": "goal-nft-adaptive-rescue-v1",
+    "rescue_strategy": "adaptive",
+    "rescue_draws": 20,
+    "rescue_batch_size": 4,
+    "rescue_fork_step": 7,
+    "rescue_random_scales": [
+      1.0,
+      2.0
+    ],
+    "rescue_trigger": "native_four_any_negative_no_positive",
+    "rescue_early_stop": "first_batch_with_full_positive",
+    "rescue_groups": [
+      "0",
+      "1-4",
+      "5-16"
+    ],
+    "winner_replay_weight": 0.1,
+    "online_scorer": true,
+    "scorer_ema_decay": 0.95,
+    "scorer_lr": 1e-05,
+    "scorer_pair_weight": 0.0,
+    "scorer_bank_source": "current_pre_update",
+    "trainable": "fm_generator.dit",
+    "draws_per_goal": 4,
+    "sampling_steps": 8,
+    "world_size": 4
+  }
+}

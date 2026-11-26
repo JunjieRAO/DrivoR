@@ -2,7 +2,7 @@
 from functools import lru_cache
 from threading import local
 
-from navsim.agents.drivoR.fm_goal_nft_scoring import FMGoalNFTScorer
+from navsim.agents.drivoR.fm_goal_nft_scoring import FMGoalNFTScorer, StateIndex
 
 
 class ThreadLocalMetricCache:
@@ -31,3 +31,12 @@ class TrainingFMGoalNFTScorer(FMGoalNFTScorer):
         # The official scorer wraps MetricCacheLoader.get_from_token in one shared LRU.
         # Use that underlying deserializer directly so even a warm token gets its own GEOS objects.
         self.load_cache = ThreadLocalMetricCache(self.load_cache.__wrapped__, maxsize=4)
+
+    def _run(self, data):
+        labels = super()._run(data)
+        if getattr(self, "track_rescue_endpoints", False) and data[0] == "train":
+            # Read the same worker's just-completed simulation before processing its next job.
+            transform = self.load_cache(data[1]).ego_state.rear_axle.as_matrix()
+            end = self.workers.scorer._states[1:, -1, StateIndex.POINT]
+            labels["sim_endpoint_local_xy"] = (end-transform[:2, 2]) @ transform[:2, :2]
+        return labels

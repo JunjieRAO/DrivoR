@@ -21,6 +21,7 @@ from navsim.agents.drivoR.fm_goal_nft_model import (
     get_native_goals, goal_nft_loss, prepare_goal_generators, sample_fixed_goals,
 )
 from navsim.agents.drivoR import fm_goal_online_scorer as online_scoring
+from navsim.agents.drivoR import fm_goal_adaptive_rescue as adaptive
 from navsim.agents.drivoR.fm_goal_training_scorer import TrainingFMGoalNFTScorer
 from navsim.agents.drivoR.fm_goal_scene_sampling import scene_token_record, shuffled_scene_rounds
 from navsim.agents.drivoR import fm_goal_planning_rescue as planning
@@ -39,6 +40,9 @@ from navsim.planning.script.run_training_drivor_fm1_nft import (
 GROUPS = ("0", "1-4", "5-16", "17-64")
 DRAWS = 4
 RESCUE_DRAWS = 12
+ADAPTIVE_DRAWS = 20
+ADAPTIVE_BUDGETS = tuple(range(DRAWS, ADAPTIVE_DRAWS + 1, DRAWS))
+TRIGGER_TYPES = ("all_negative", "mixed_no_positive")
 RESCUE_GROUPS = GROUPS[:3]
 PACK_FIELDS = ("safe", "positive", "negative", "pdm", "ep", "first_failure_s")
 POSITIVE_FAILURE_REASONS = (
@@ -71,9 +75,9 @@ def arguments():
                         help="Endpoint dead-zone penalty on positive NFT rows")
     parser.add_argument("--winner-distance-weighting", choices=("none", "linear_1m_2m"), default="none",
                         help="Weight winner replay by its physical XY distance to the expert endpoint")
-    parser.add_argument("--rescue-draws", type=int, choices=(0, RESCUE_DRAWS), default=0,
-                        help="Extra independent draws per selected four-unsafe goal in the three difficult buckets")
-    parser.add_argument("--rescue-strategy", choices=("independent", "planning", "random"), default="independent")
+    parser.add_argument("--rescue-draws", type=int, choices=(0, RESCUE_DRAWS, ADAPTIVE_DRAWS), default=0,
+                        help="Extra candidate budget per triggered goal in the first three difficulty groups")
+    parser.add_argument("--rescue-strategy", choices=("independent", "planning", "random", "adaptive"), default="independent")
     parser.add_argument("--rescue-fork-step", type=int, choices=planning.FORK_STEPS, default=planning.FORK_STEP,
                         help="Native Euler updates completed before the planning intervention (default 4)")
     parser.add_argument("--rounds", type=int, default=100)
@@ -102,6 +106,10 @@ def arguments():
         parser.error("--positive-endpoint-weight must be finite and nonnegative")
     if args.winner_distance_weighting != "none" and not args.winner_replay_weight:
         parser.error("--winner-distance-weighting requires positive --winner-replay-weight")
+    if args.rescue_strategy == "adaptive" and (args.rescue_draws != ADAPTIVE_DRAWS or args.rescue_fork_step != 7):
+        parser.error("Adaptive rescue requires --rescue-draws 20 --rescue-fork-step 7")
+    if args.rescue_draws == ADAPTIVE_DRAWS and args.rescue_strategy != "adaptive":
+        parser.error("--rescue-draws 20 requires --rescue-strategy adaptive")
     if args.rescue_strategy in ("planning", "random") and not args.rescue_draws:
         parser.error("A paired branch strategy requires --rescue-draws 12")
     if args.rescue_strategy == "independent" and args.rescue_fork_step != planning.FORK_STEP:
@@ -254,14 +262,15 @@ def record_long_goal_progress(scores, stats):
             stats[(scope, "abs_error_bin", int(index))] += int(frequency)
 
 
-def pack_active_goals(scene, ego, goals, slots, terminal, scores, stats):
+def pack_active_goals(scene, ego, goals, slots, terminal, scores, stats, *, adaptive_draws=False):
     """Within each active scene: equal goal masses, then 1:1 signs, then equal same-sign draws."""
     slots = np.asarray(slots, dtype=np.int64)
     goal_ids, inverse, sizes = np.unique(slots, return_inverse=True, return_counts=True)
-    if (slots.ndim != 1 or not len(slots) or not np.isin(sizes, (DRAWS, DRAWS + RESCUE_DRAWS)).all()
+    permitted = (DRAWS, *(DRAWS + k for k in ADAPTIVE_BUDGETS)) if adaptive_draws else (DRAWS, DRAWS + RESCUE_DRAWS)
+    if (slots.ndim != 1 or not len(slots) or not np.isin(sizes, permitted).all()
             or np.any(slots < 0) or np.any(slots >= len(goals))
             or np.count_nonzero(slots[1:] != slots[:-1]) + 1 != len(goal_ids)):
-        raise ValueError("Each sampled native slot must have one contiguous group of 4 or 16 draws")
+        raise ValueError(f"Each sampled native slot must have one contiguous group with a supported size {permitted}")
     pos = np.asarray(scores["positive"], dtype=bool)
     neg = np.asarray(scores["negative"], dtype=bool)
     safe = np.asarray(scores["safe"], dtype=bool)
@@ -298,8 +307,7 @@ def rescue_noise(seed, round_id, token, slot, draws, device, dtype):
     return torch.randn(draws, 8, 4, generator=rng, device=device, dtype=dtype)
 
 
-def record_rescue(initial_slots, initial_scores, extra_slots, extra_scores, stats):
-    """Per-scene nested +4/+8/+12 outcomes. A safe but neutral draw does not recover a pair."""
+def record_initial_four(initial_slots, initial_scores, stats):
     raw = np.asarray(initial_slots).reshape(-1, DRAWS)
     safe = np.asarray(initial_scores["safe"], dtype=bool).reshape(raw.shape)
     positive = np.asarray(initial_scores["positive"], dtype=bool).reshape(raw.shape)
@@ -308,6 +316,12 @@ def record_rescue(initial_slots, initial_scores, extra_slots, extra_scores, stat
                            all_unsafe_goals=(~safe.any(axis=1)).sum(), active_goals=active.sum(),
                            active_scenes=active.any()).items():
         stats[("initial_four", key)] += int(value)
+    return raw, safe, positive, active
+
+
+def record_rescue(initial_slots, initial_scores, extra_slots, extra_scores, stats):
+    """Per-scene nested +4/+8/+12 outcomes. A safe but neutral draw does not recover a pair."""
+    raw, safe, _, active = record_initial_four(initial_slots, initial_scores, stats)
     extra = np.asarray(extra_slots).reshape(-1, RESCUE_DRAWS)
     stats[("rescue", "trigger_goals")] += len(extra)
     stats[("rescue", "trigger_scenes")] += int(bool(len(extra)))
@@ -407,9 +421,113 @@ def planning_event_report(counts, name):
     return metrics
 
 
+def record_adaptive(slots, score, extra_slots, extra, modes, stats, *, enabled):
+    """Track real batches and their loss mass. A safe-but-neutral draw can change the next batch's mode."""
+    native, safe, pos, active = record_initial_four(slots, score, stats)
+    negative = np.asarray(score["negative"], dtype=bool).reshape(native.shape)
+    if (not np.array_equal(negative, ~safe) or (pos & negative).any()
+            or not np.all(native == native[:, :1]) or len(set(native[:, 0])) != len(native)):
+        raise ValueError("Invalid four-draw slot grouping or native rescue labels")
+    trigger = negative.any(axis=1) & ~pos.any(axis=1)
+    stats[("initial_four", "any_negative_no_positive")] += int(trigger.sum())
+    ids = np.flatnonzero(trigger) if enabled else []
+    extra_slots = np.asarray(extra_slots)
+    modes = np.asarray(modes)
+    if extra_slots.shape != modes.shape or set(extra_slots) != set(native[ids, 0]):
+        raise RuntimeError("Adaptive rescue slots do not match the eligible native triggers")
+    stats[("rescue", "trigger_goals")] += len(ids)
+    stats[("rescue", "trigger_scenes")] += int(bool(len(ids)))
+    if not len(ids):
+        return
+    new_pos = np.asarray(extra["positive"], dtype=bool)
+    new_safe = np.asarray(extra["safe"], dtype=bool)
+    if (new_pos.shape != extra_slots.shape or new_safe.shape != extra_slots.shape or (new_pos & ~new_safe).any()
+            or not np.array_equal(extra["negative"], ~new_safe)):
+        raise ValueError("Invalid safety/quality labels on adaptive rescue draws")
+    stats[("rescue", "draws")] += len(extra_slots)
+    stats[("rescue", "safe_draws")] += int(new_safe.sum())
+    stats[("rescue", "positive_draws")] += int(new_pos.sum())
+    first_hits = []
+    native_negative_shares = []
+    for i in ids:
+        rows = extra_slots == native[i, 0]
+        size = int(rows.sum())
+        if size not in ADAPTIVE_BUDGETS:
+            raise RuntimeError("Adaptive rescue must return between one and five complete four-draw batches")
+        positives = new_pos[rows].reshape(-1, DRAWS).any(1)
+        if positives[:-1].any() or (size < ADAPTIVE_DRAWS and not positives[-1]):
+            raise RuntimeError("Adaptive rescue stopped early or continued after finding a positive")
+        already_safe = bool(safe[i].any())
+        kind = "mixed_no_positive" if already_safe else "all_negative"
+        stats[("adaptive", kind, "trigger_goals")] += 1
+        stats[("adaptive", kind, "draws")] += size
+        for batch, (safe_batch, mode_batch) in enumerate(zip(
+                new_safe[rows].reshape(-1, DRAWS), modes[rows].reshape(-1, DRAWS), strict=True)):
+            mode = "random1" if batch == 0 else "random2"
+            if already_safe:
+                mode = "directed"
+            if not np.all(mode_batch == mode):
+                raise RuntimeError("Adaptive rescue phase disagrees with the previously observed safety labels")
+            k = ADAPTIVE_BUDGETS[batch]
+            stats[("adaptive", k, mode)] += 1
+            stats[("adaptive", k, "first_safe_goals")] += int(not already_safe and safe_batch.any())
+            already_safe |= bool(safe_batch.any())
+        if positives[-1]:
+            first_hits.append(size)
+            stats[("adaptive", kind, "recovered_goals")] += 1
+            stats[("adaptive", kind, size, "first_positive_goals")] += 1
+            stats[("adaptive", size, "first_positive_goals")] += 1
+            stats[("adaptive", "early_stop_goals")] += int(size < ADAPTIVE_DRAWS)
+            native_negatives = negative[i].sum()
+            native_negative_shares.append(native_negatives / (native_negatives + (~new_safe[rows]).sum()))
+        else:
+            stats[("adaptive", kind, "budget_exhausted_no_positive")] += 1
+    for k in ADAPTIVE_BUDGETS:
+        recovered = sum(n <= k for n in first_hits)
+        stats[("rescue", k, "goals")] += recovered
+        stats[("rescue", k, "scenes")] += int(recovered > 0)
+        stats[("rescue", k, "new_active_scenes")] += int(recovered > 0 and not active.any())
+    if first_hits:
+        sign_mass = .5 / (active.sum() + len(first_hits))
+        positive_mass = sign_mass * len(first_hits)
+        original_negative_mass = sign_mass * sum(native_negative_shares)
+        stats[("rescue", "positive_mass")] += positive_mass
+        stats[("rescue", "initial_negative_mass")] += original_negative_mass
+        stats[("rescue", "extra_negative_mass")] += positive_mass - original_negative_mass
+
+
+def combine_rescue_rows(slots, terminal, score, extra_slots, extra_terminal, extra, stats):
+    stats.update(sum_plan_error=float(extra["plan_goal_error_m"].sum()),
+                 sum_sim_error=float(extra["sim_goal_error_m"].sum()))
+    combined_slots = np.concatenate((slots, extra_slots))
+    order = np.argsort(combined_slots, kind="stable")
+    combined_scores = {k: np.concatenate((score[k], extra[k]))[order] for k in PACK_FIELDS}
+    return combined_slots[order], torch.cat([terminal, extra_terminal])[order], combined_scores
+
+
+def extend_adaptive_goals(args, scorer, old, scene, ego, goals, slots, terminal, score, token, group, round_id,
+                          stats, forks, original_poses):
+    negative = score["negative"].reshape(-1, DRAWS)
+    positive = score["positive"].reshape(-1, DRAWS)
+    enabled = group in RESCUE_GROUPS
+    trigger = negative.any(axis=1) & ~positive.any(axis=1)
+    if not enabled or not trigger.any():
+        record_adaptive(slots, score, [], {}, [], stats, enabled=enabled)
+        return slots, terminal, score
+    rows = np.arange(len(slots)).reshape(-1, DRAWS)[trigger]
+    extra_slots, extra_terminal, extra, modes = adaptive.search_adaptive(
+        old, scene, ego, goals, slots[rows[:, 0]], forks[rows], terminal[rows], original_poses[rows],
+        {k: score[k][rows] for k in adaptive.SCORE_FIELDS}, scorer, args.seed, round_id, token)
+    record_adaptive(slots, score, extra_slots, extra, modes, stats, enabled=enabled)
+    return combine_rescue_rows(slots, terminal, score, extra_slots, extra_terminal, extra, stats)
+
+
 def extend_unsafe_goals(args, scorer, old, scene, ego, goals, slots, terminal, score, token, group, round_id, stats,
                         *, forks=None, original_poses=None):
     """Use the native sampler and labels; batch only additional work and leave the initial noise stream untouched."""
+    if getattr(args, "rescue_strategy", "independent") == "adaptive":
+        return extend_adaptive_goals(args, scorer, old, scene, ego, goals, slots, terminal, score, token, group,
+                                     round_id, stats, forks, original_poses)
     safe4 = np.asarray(score["safe"]).reshape(-1, DRAWS)
     triggers = slots.reshape(-1, DRAWS)[~safe4.any(axis=1), 0] if group in RESCUE_GROUPS else []
     extra_slots = np.repeat(triggers, RESCUE_DRAWS).astype(np.int64)
@@ -449,12 +567,7 @@ def extend_unsafe_goals(args, scorer, old, scene, ego, goals, slots, terminal, s
         restore_planning_labels(extra, score, parent_rows, meta, stats)
         record_planning_displacement(poses, original_poses, parent_rows, score["first_failure_s"], meta, stats)
     record_rescue(slots, score, extra_slots, extra, stats)
-    stats.update(sum_plan_error=float(extra["plan_goal_error_m"].sum()),
-                 sum_sim_error=float(extra["sim_goal_error_m"].sum()))
-    combined_slots = np.concatenate((slots, extra_slots))
-    order = np.argsort(combined_slots, kind="stable")
-    combined_scores = {k: np.concatenate((score[k], extra[k]))[order] for k in PACK_FIELDS}
-    return combined_slots[order], torch.cat([terminal, *extra_terminals])[order], combined_scores
+    return combine_rescue_rows(slots, terminal, score, extra_slots, torch.cat(extra_terminals), extra, stats)
 
 
 @torch.no_grad()
@@ -505,7 +618,7 @@ def collect(args, agent, old, scorer, index, shard, round_id, device, *, replay_
             for block in np.array_split(slots, math.ceil(len(slots) / 64)):
                 raw = goals[i:i+1].index_select(1, torch.as_tensor(block, device=device))
                 noise = torch.randn(1, len(block), 8, 4, device=device, dtype=goals.dtype)
-                if getattr(args, "rescue_strategy", "independent") in ("planning", "random") and group in RESCUE_GROUPS:
+                if getattr(args, "rescue_strategy", "independent") in ("planning", "random", "adaptive") and group in RESCUE_GROUPS:
                     target, poses, fork = planning.sample_with_fork(
                         old, scene[i:i+1], ego[i:i+1], raw, noise,
                         fork_step=getattr(args, "rescue_fork_step", planning.FORK_STEP))
@@ -540,7 +653,7 @@ def collect(args, agent, old, scorer, index, shard, round_id, device, *, replay_
                     tokens[i], batch[i][1], round_id, stats[batch[i][1]], forks=forks, original_poses=poses,
                 )
             rows = pack_active_goals(scene[i].cpu(), ego[i].cpu(), goals_cpu[i], slots, terminal,
-                                     score, stats[batch[i][1]])
+                                     score, stats[batch[i][1]], adaptive_draws=getattr(args, "rescue_strategy", None) == "adaptive")
             if rows is not None:
                 active_rows.append(rows)
                 if active_tokens is not None:
@@ -797,14 +910,36 @@ def rescue_report(counts, divisor, winner_weight, strategy="independent"):
     initial_negative = coefficient("initial_negative_mass")
     extra_negative = coefficient("extra_negative_mass")
     nonzero = counts[("random_direction", "nonzero_pairs")]
+    adaptive_mode = strategy == "adaptive"
+    prefixes = ADAPTIVE_BUDGETS if adaptive_mode else (4, 8, 12)
+    adaptive_report = {}
+    if adaptive_mode:
+        adaptive_report = {
+            "early_stop_goals": int(counts[("adaptive", "early_stop_goals")]),
+            "by_native_outcome": {
+                kind: {**{k: int(counts[("adaptive", kind, k)]) for k in
+                           ("trigger_goals", "draws", "recovered_goals", "budget_exhausted_no_positive")},
+                       "first_positive_by_extra_budget": {
+                           f"plus_{k}": int(counts[("adaptive", kind, k, "first_positive_goals")]) for k in prefixes}}
+                for kind in TRIGGER_TYPES
+            },
+            "batches": {
+                f"plus_{k}": {v: int(counts[("adaptive", k, v)]) for v in
+                              ("random1", "random2", "directed", "first_safe_goals", "first_positive_goals")}
+                for k in prefixes
+            },
+        }
+    initial_keys = ("goals", "draws", "safe_draws", "positive_draws", "all_unsafe_goals", "active_goals", "active_scenes")
+    if adaptive_mode:
+        initial_keys += ("any_negative_no_positive",)
     return {
-        "initial_four": {k: int(counts[("initial_four", k)]) for k in (
-            "goals", "draws", "safe_draws", "positive_draws", "all_unsafe_goals", "active_goals", "active_scenes")},
+        "initial_four": {k: int(counts[("initial_four", k)]) for k in initial_keys},
         f"{strategy}_rescue": {
             **{k: int(counts[("rescue", k)]) for k in
                ("trigger_goals", "trigger_scenes", "draws", "safe_draws", "positive_draws")},
             "prefix": {f"plus_{k}": {v: int(counts[("rescue", k, v)]) for v in
-                                     ("goals", "scenes", "new_active_scenes")} for k in (4, 8, 12)},
+                                     ("goals", "scenes", "new_active_scenes")} for k in prefixes},
+            **adaptive_report,
             "recovered_goal_positive_objective_mass": positive,
             "recovered_goal_initial_negative_objective_mass": initial_negative,
             "recovered_goal_extra_negative_objective_mass": extra_negative,
@@ -827,14 +962,21 @@ def rescue_report(counts, divisor, winner_weight, strategy="independent"):
     }
 
 
-def check_rescue_counts(counts):
+def check_rescue_counts(counts, strategy="independent"):
     def initial(key):
         return counts[("initial_four", key)]
     extra = counts[("rescue", "draws")]
-    if (counts["draws"] != initial("draws") + extra or extra != RESCUE_DRAWS * counts[("rescue", "trigger_goals")]
+    adaptive_mode = strategy == "adaptive"
+    budget = ADAPTIVE_DRAWS if adaptive_mode else RESCUE_DRAWS
+    if adaptive_mode:
+        expected_draws = DRAWS * sum(counts[("adaptive", k, mode)] for k in ADAPTIVE_BUDGETS
+                                      for mode in ("random1", "random2", "directed"))
+    else:
+        expected_draws = budget * counts[("rescue", "trigger_goals")]
+    if (counts["draws"] != initial("draws") + extra or extra != expected_draws
             or counts["sampled_goals"] != initial("goals")
-            or counts["active_goals"] != initial("active_goals") + counts[("rescue", RESCUE_DRAWS, "goals")]
-            or counts["active_scenes"] != initial("active_scenes") + counts[("rescue", RESCUE_DRAWS, "new_active_scenes")]):
+            or counts["active_goals"] != initial("active_goals") + counts[("rescue", budget, "goals")]
+            or counts["active_scenes"] != initial("active_scenes") + counts[("rescue", budget, "new_active_scenes")]):
         raise RuntimeError("Initial/extended draw counts and recovered pair counts disagree")
 
 
@@ -931,6 +1073,12 @@ def train(args, cleanup):
                 metadata.update(rescue_random_rng="drivor-random-rescue-v1/seed/round/token/slot/pair",
                                 rescue_direction="smooth_xy_first_harmonic_tangent_yaw",
                                 rescue_norm_match="per_pair_encoded_l2")
+        if args.rescue_strategy == "adaptive":
+            metadata.update(training_scheme="goal-nft-adaptive-rescue-v1", rescue_batch_size=DRAWS,
+                            rescue_trigger="native_four_any_negative_no_positive",
+                            rescue_early_stop="first_batch_with_full_positive", rescue_random_scales=[1., 2.],
+                            rescue_rng="paired_random_rescue_seed_round_token_slot",
+                            rescue_direction="fresh_random_until_safe_then_target_safe_parent")
     else:
         metadata.pop("rescue_draws")
     if args.rescue_strategy == "independent":
@@ -953,6 +1101,8 @@ def train(args, cleanup):
     online_scorer = online_scoring.OnlineScorer(agent) if adapt_scorer else None
     optimizer = torch.optim.AdamW(current.dit.parameters(), lr=args.lr, weight_decay=0.)
     scorer = TrainingFMGoalNFTScorer(args.metric_cache, args.reward_workers)
+    if args.rescue_strategy == "adaptive":
+        scorer.track_rescue_endpoints = True
     if rank == 0:
         print(f"Goal NFT scoring: {args.reward_workers if args.reward_workers > 1 else 1} execution thread(s) per rank; "
               "one private deserialized metric-cache LRU (capacity 4) per execution thread.", flush=True)
@@ -994,10 +1144,11 @@ def train(args, cleanup):
         if args.rescue_draws:
             for group in GROUPS:
                 counts = groups[group]
-                check_rescue_counts(counts)
-                expected = counts[("initial_four", "all_unsafe_goals")] if group in RESCUE_GROUPS else 0
+                check_rescue_counts(counts, args.rescue_strategy)
+                trigger_key = "any_negative_no_positive" if args.rescue_strategy == "adaptive" else "all_unsafe_goals"
+                expected = counts[("initial_four", trigger_key)] if group in RESCUE_GROUPS else 0
                 if counts[("rescue", "trigger_goals")] != expected:
-                    raise RuntimeError(f"Independent rescue trigger count differs from four-unsafe goals in {group}")
+                    raise RuntimeError(f"Rescue trigger count differs from {trigger_key} goals in {group}")
         active = total["active_scenes"]
         divisor = max(args.active_floor, active)
         rollout_seconds = time.monotonic() - start

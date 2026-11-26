@@ -82,6 +82,35 @@ def validate_weights(checkpoint, step, base, contract, native):
     return sha, changed, {k:meta[k] for k in keys if k in meta}
 
 
+def load_online_heads(model, checkpoint, step):
+    """Use the online heads trained alongside the generator from this exact checkpoint."""
+    import torch
+    from navsim.agents.drivoR.fm_goal_scorer_adaptation import HEADS, STATE_PREFIX
+
+    data = torch.load(checkpoint, map_location="cpu", mmap=True, weights_only=False)
+    state = data["online_scorer_state"]
+    if (not data["nft"].get("online_scorer") or data["global_step"] != step
+            or state["version"] != 1 or state["round"] != step or set(state["heads"]) != set(HEADS)):
+        raise ValueError("The checkpoint does not contain the matching online scorer")
+    modules = model.scorer.pred_score
+    targets = {f"{STATE_PREFIX}{name}.{key}": param for name in HEADS
+               for key, param in modules[name].named_parameters()}
+    online = state["online"]
+    if online.keys() != targets.keys():
+        raise ValueError("Online scorer tensor keys differ from the native five heads")
+    changed = set()
+    with torch.no_grad():
+        for key, target in targets.items():
+            value = online[key]
+            if value.shape != target.shape or value.dtype != target.dtype or not torch.isfinite(value).all():
+                raise ValueError(f"Invalid online scorer tensor at {key}")
+            if not torch.equal(value, target.cpu()):
+                changed.add(key[len(STATE_PREFIX):].split(".", 1)[0])
+            target.copy_(value)
+    if changed != set(HEADS):
+        raise ValueError("At least one trained scorer head still matches its initialization")
+
+
 def run(args):
     import cv2
     import torch
@@ -146,6 +175,8 @@ def run(args):
         return
     agent = native.load_agent(config,args.checkpoint,device)
     model = agent._drivor_model
+    if contract.get("deployment_scorer") == "online":
+        load_online_heads(model, args.checkpoint, args.round)
     if [model._config[k] for k in ("noc","dac","ddc","ttc","ep","comfort")] != [1,1,0,5,5,2]:
         raise ValueError("Learned scorer assembly differs from the official run")
     scorer = native.scoring.FMGoalNFTScorer(metric_cache,args.workers)
