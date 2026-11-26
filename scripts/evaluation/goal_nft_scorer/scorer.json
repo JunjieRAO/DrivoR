@@ -1,0 +1,20 @@
+{
+  "expected_nft": {
+    "training_scheme": "goal-nft-e4-scorer-heads-v1",
+    "trainable": "scorer.pred_score.active_heads",
+    "scorer_heads": ["no_at_fault_collisions", "drivable_area_compliance", "time_to_collision_within_bound", "ego_progress", "comfort"],
+    "base_sha256": "1f3246dfb5ffabc4f21242f61d7d85e6aa229067a8ed51bc4a6a2b1a606dc7f9",
+    "sampling_steps": 8,
+    "native_candidates": 64,
+    "draws_per_goal": 1,
+    "pair_weight": 0.25,
+    "lr": 0.00001
+  },
+  "trainable_prefixes": [
+    "agent._drivor_model.scorer.pred_score.no_at_fault_collisions.",
+    "agent._drivor_model.scorer.pred_score.drivable_area_compliance.",
+    "agent._drivor_model.scorer.pred_score.time_to_collision_within_bound.",
+    "agent._drivor_model.scorer.pred_score.ego_progress.",
+    "agent._drivor_model.scorer.pred_score.comfort."
+  ]
+}
