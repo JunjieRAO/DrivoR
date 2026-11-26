@@ -1,0 +1,28 @@
+{
+  "label": "winner10_random_rescue12_fork7_shuffled_cycles",
+  "previous_evaluation": {
+    "path": "/mnt/workspace/roa7sgh/DrivoR/exp/ke/fm_goal_nft_winner10_random12_fork7_round100_20261126_075442/navtest_v1_paired",
+    "checkpoint_sha256": "3ecff8ddaa78d8b4b7eaafbc08c8a3a78fb410ef0ceb324335a70ee2103bb302"
+  },
+  "expected_nft": {
+    "training_scheme": "goal-nft-random-rescue-v1",
+    "rescue_strategy": "random",
+    "scene_sampling": "shuffled_cycles",
+    "rescue_draws": 12,
+    "rescue_fork_step": 7,
+    "rescue_groups": ["0", "1-4", "5-16"],
+    "rescue_rng": "drivor-planning-rescue-v1/seed/round/token/slot",
+    "rescue_random_rng": "drivor-random-rescue-v1/seed/round/token/slot/pair",
+    "rescue_direction": "smooth_xy_first_harmonic_tangent_yaw",
+    "rescue_norm_match": "per_pair_encoded_l2",
+    "rescue_lateral_m": [0.3, 0.7],
+    "rescue_lag_s": [0.25, 0.5],
+    "rescue_parent_policy": "permuted_four_then_two_distinct_opposite_amplitude",
+    "winner_replay_weight": 0.1,
+    "winner_supervision": "native",
+    "draws_per_goal": 4,
+    "sampling_steps": 8,
+    "world_size": 4,
+    "trainable": "fm_generator.dit"
+  }
+}

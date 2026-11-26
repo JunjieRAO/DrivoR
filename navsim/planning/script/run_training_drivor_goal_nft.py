@@ -21,6 +21,7 @@ from navsim.agents.drivoR.fm_goal_nft_model import (
     get_native_goals, goal_nft_loss, prepare_goal_generators, sample_fixed_goals,
 )
 from navsim.agents.drivoR.fm_goal_training_scorer import TrainingFMGoalNFTScorer
+from navsim.agents.drivoR.fm_goal_scene_sampling import scene_token_record, shuffled_scene_rounds
 from navsim.agents.drivoR import fm_goal_planning_rescue as planning
 from navsim.agents.drivoR.fm_nft_checkpoint import (
     gather_rng_states, load_training_checkpoint, restore_training_checkpoint, training_state,
@@ -57,6 +58,8 @@ def arguments():
     parser.add_argument("--resume-from", type=Path)
     parser.add_argument("--allow-partial-pools", action="store_true", help="Use a navtrain subset for a smoke test")
     parser.add_argument("--scene-quotas", type=int, nargs=4, default=[8, 24, 32, 64], metavar=("H0", "H1", "H2", "CONTROL"))
+    parser.add_argument("--scene-sampling", choices=("independent", "shuffled_cycles"), default="independent",
+                        help="Shuffle each bucket without replacement until it is exhausted")
     parser.add_argument("--goal-caps", type=int, nargs=4, default=[64, 32, 32, 16])
     parser.add_argument("--active-floor", type=int, default=32)
     parser.add_argument("--winner-replay-weight", type=float, default=0.,
@@ -452,7 +455,7 @@ def extend_unsafe_goals(args, scorer, old, scene, ego, goals, slots, terminal, s
 
 
 @torch.no_grad()
-def collect(args, agent, old, scorer, index, shard, round_id, device, *, replay_batches=None):
+def collect(args, agent, old, scorer, index, shard, round_id, device, *, replay_batches=None, active_tokens=None):
     stats = {g: Counter() for g in GROUPS}
     caps = dict(zip(GROUPS, args.goal_caps))
     active_rows = []
@@ -527,6 +530,8 @@ def collect(args, agent, old, scorer, index, shard, round_id, device, *, replay_
                                      score, stats[batch[i][1]])
             if rows is not None:
                 active_rows.append(rows)
+                if active_tokens is not None:
+                    active_tokens.append(tokens[i])
     if not active_rows:
         return None, stats
     scenes, egos, slots, banks, terminals, rewards, weights, masks = zip(*active_rows)
@@ -870,11 +875,14 @@ def train(args, cleanup):
         if len(set(hashes)) != 1:
             raise ValueError("Ranks loaded different frozen training pools")
     metadata = {k: str(v.resolve()) if isinstance(v, Path) else v for k, v in vars(args).items()}
+    shuffled_cycles = getattr(args, "scene_sampling", "independent") == "shuffled_cycles"
+    if not shuffled_cycles:
+        metadata.pop("scene_sampling", None)
     if not args.positive_endpoint_weight and args.winner_distance_weighting == "none":
         # Preserve the identity of existing configs and resumable checkpoints.
         metadata.pop("positive_endpoint_weight")
         metadata.pop("winner_distance_weighting")
-    # The native checkpoint needs an epoch index; stratified rounds sample with replacement across rounds.
+    # Native checkpoints need a nominal epoch index; each bucket has its own sampling schedule.
     nominal_rounds_per_epoch = math.ceil(sum(len(p) for p in pools.values()) / sum(args.scene_quotas))
     metadata.update(training_scheme="goal-nft-experiment-a-v1", rounds_per_epoch=nominal_rounds_per_epoch,
                     world_size=world, draws_per_goal=DRAWS, sampling_steps=8, pool_sha256=pool_hash,
@@ -939,14 +947,23 @@ def train(args, cleanup):
                 handle.write((json.dumps(metadata, indent=2) + "\n").encode())
             print(json.dumps(metadata), flush=True)
 
+    cycle_rounds = shuffled_scene_rounds(pools, GROUPS, args.scene_quotas, args.seed,
+                                         completed=completed) if shuffled_cycles else None
     for round_id in range(completed + 1, args.rounds + 1):
         start = time.monotonic()
-        selected = sample_round(pools, args.scene_quotas, args.seed, round_id)
+        selected = next(cycle_rounds) if shuffled_cycles else sample_round(pools, args.scene_quotas, args.seed, round_id)
         torch.manual_seed(args.seed + 100003 * round_id + rank)
         replay_batches = [] if args.winner_replay_weight else None
+        active_tokens = [] if shuffled_cycles else None
         rows, local = collect(args, agent, old, scorer, index, selected[rank::world], round_id, device,
-                              replay_batches=replay_batches)
+                              replay_batches=replay_batches, active_tokens=active_tokens)
         groups, total = merge_stats(local, world)
+        if shuffled_cycles:
+            rank_active = [active_tokens]
+            if world > 1:
+                rank_active = [None] * world
+                dist.all_gather_object(rank_active, active_tokens)
+            token_record = scene_token_record(selected, rank_active, groups)
         if total["scenes"] != len(selected):
             raise RuntimeError("Distributed scene count differs from the scheduled round")
         if args.rescue_draws:
@@ -970,6 +987,8 @@ def train(args, cleanup):
                 record = {"round": round_id, **report(total, *report_options), **metrics, "normalization_scenes": divisor,
                           "groups": {g: report(groups[g], *report_options) for g in GROUPS},
                           "rollout_seconds": rollout_seconds, "round_compute_seconds": time.monotonic() - start}
+                if shuffled_cycles:
+                    record["scene_tokens"] = token_record
                 line = json.dumps(record, allow_nan=False)
                 with (output / "rounds.jsonl").open("a", encoding="utf-8") as journal:
                     journal.write(line + "\n")
