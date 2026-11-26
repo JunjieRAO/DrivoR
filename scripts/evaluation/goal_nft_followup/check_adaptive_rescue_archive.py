@@ -20,7 +20,7 @@ SOURCE = Path("/mnt/workspace/roa7sgh/DrivoR/exp/ke/training_drivoR_FM_Goal_Nav1
 DEFAULT_TOKENS = ("b25bde4ed9545d13", "a92e733e0f1b5098", "1e1d14980ebe5c75")
 
 
-def check_scene(row, work, model, scorer, noise_for, totals):
+def check_scene(row, work, model, scorer, noise_for, totals, *, mixed_only=False):
     token = row["token"]
     expected = {item["slot"]: item for item in row["goals"]}
     with np.load(work / "baseline_raw" / (token + ".npz")) as raw:
@@ -46,6 +46,8 @@ def check_scene(row, work, model, scorer, noise_for, totals):
     # Batch the original all-negative slots in the archive's order before checking new mixed triggers.
     noise = torch.stack([noise_for([token], f"holdout/{i}", 64, torch.device("cpu"))[0] for i in range(4)], dim=1)
     for mixed, selected_rows in ((False, np.flatnonzero(all_negative)), (True, np.flatnonzero(active & ~all_negative))):
+        if mixed_only and not mixed:
+            continue
         tag = "mixed" if mixed else "all_negative"
         for offset in range(0, len(selected_rows), 8):
             idx = selected_rows[offset:offset+8]
@@ -96,9 +98,15 @@ def main():
     archive = work / "paired_20_random_scale_ablation_20261126_v1/paired.json.gz"
     with gzip.open(archive, "rt") as file:
         rows = json.load(file)
+    mixed_tokens = set()
     if not args.all_scenes:
         by_token = {r["token"]: r for r in rows}
         rows = [by_token[t] for t in args.tokens]
+        if tuple(args.tokens) == DEFAULT_TOKENS:
+            # These extra scenes exercise the expanded trigger. The first three alone
+            # reproduce the 145 all-negative goals and 2,004 published draws.
+            mixed_tokens = {"c76b489f3e6e5473", "b600e145caf35f51", "8328170107755e97"}
+            rows.extend(by_token[t] for t in sorted(mixed_tokens))
     sys.path.insert(0, str(work / "tools"))
     from infer import noise_for  # Frozen validation noise used to build the archive.
 
@@ -118,7 +126,7 @@ def main():
     try:
         with torch.inference_mode():
             for row in rows:
-                check_scene(row, work, model, scorer, noise_for, totals)
+                check_scene(row, work, model, scorer, noise_for, totals, mixed_only=row["token"] in mixed_tokens)
     finally:
         scorer.close()
     if not args.all_scenes and tuple(args.tokens) == DEFAULT_TOKENS and not totals["mixed_goals"]:
