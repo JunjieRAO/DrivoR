@@ -119,6 +119,25 @@ class OnlineScorerTests(unittest.TestCase):
             torch.testing.assert_close(resumed.ema[key], state["ema"][key], rtol=0, atol=0)
 
     @patch.object(online, "sample_fixed_goals", sample)
+    def test_full_absolute_scorer_updates_attention_without_rank(self):
+        agent = TinyAgent()
+        model = agent._drivor_model
+        model.pos_embed = nn.Linear(3, 3)
+        model.scorer_attention = nn.Linear(3, 3)
+        original = model.score_proposals
+        model.score_proposals = lambda poses, ego, scene: original(
+            model.scorer_attention(model.pos_embed(poses)), ego, scene)
+        adapt = online.OnlineScorer(agent, full=True, component_rank=False)
+        with patch.object(online, "component_ranks", side_effect=AssertionError):
+            info = run_round(agent, adapt, Simulator(), 1)
+        self.assertAlmostEqual(info["objective"], np.mean([info[k + "_bce"] for k in online.HEADS.values()]), places=6)
+        assert info["scorer_attention_grad_norm"] > 0 and info["pos_embed_grad_norm"] > 0
+        state = adapt.checkpoint(1)
+        assert state["component_rank_weight"] == 0 and not state["rank_components"]
+        with self.assertRaises(ValueError):
+            online.OnlineScorer(agent, full=True).restore(state, 1)
+
+    @patch.object(online, "sample_fixed_goals", sample)
     def test_native_bank_scope_update_and_ema(self):
         a = TinyAgent()
         before = {k: v.detach().clone() for k, v in a.named_parameters()}

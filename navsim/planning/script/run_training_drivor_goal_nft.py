@@ -21,6 +21,7 @@ from navsim.agents.drivoR.fm_goal_nft_model import (
     get_native_goals, goal_nft_loss, prepare_goal_generators, sample_fixed_goals,
 )
 from navsim.agents.drivoR import fm_goal_online_scorer as online_scoring
+from navsim.agents.drivoR import fm_goal_multilabel as multilabel
 from navsim.agents.drivoR import fm_goal_adaptive_rescue as adaptive
 from navsim.agents.drivoR.fm_goal_training_scorer import TrainingFMGoalNFTScorer
 from navsim.agents.drivoR.fm_goal_scene_sampling import scene_token_record, shuffled_scene_rounds
@@ -67,6 +68,13 @@ def arguments():
                         help="Separately adapt the five scorer heads on one native draw per goal")
     parser.add_argument("--full-scorer-component-rank", action="store_true",
                         help="Train the whole score path and add within-scene NC/DAC/TTC/EP ranking")
+    parser.add_argument("--full-scorer-absolute", action="store_true",
+                        help="Update the full scorer path with the five absolute targets only")
+    parser.add_argument("--offline-goal-library", type=Path,
+                        help="Root containing the token index and per-log NAVSIM goal shards")
+    parser.add_argument("--goal-targets", choices=("static", "rotating"), default="static")
+    parser.add_argument("--goal-lr", type=float, default=1e-5)
+    parser.add_argument("--goal-diversity-weight", type=float, default=0.)
     parser.add_argument("--scene-sampling", choices=("independent", "shuffled_cycles"), default="independent",
                         help="Shuffle each bucket without replacement until it is exhausted")
     parser.add_argument("--goal-caps", type=int, nargs=4, default=[64, 32, 32, 16])
@@ -96,6 +104,12 @@ def arguments():
     parser.add_argument("--max-grad-norm", type=float, default=1.)
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cuda")
     args = parser.parse_args()
+    if args.full_scorer_absolute and (not args.online_scorer or args.full_scorer_component_rank):
+        parser.error("--full-scorer-absolute requires the online scorer with component ranking disabled")
+    if not math.isfinite(args.goal_lr) or args.goal_lr <= 0 or not math.isfinite(args.goal_diversity_weight) or args.goal_diversity_weight < 0:
+        parser.error("Multi-goal learning rate must be positive and diversity weight nonnegative")
+    if not args.offline_goal_library and (args.goal_targets != "static" or args.goal_diversity_weight):
+        parser.error("--goal-targets rotating and --goal-diversity-weight require --offline-goal-library")
     if args.full_scorer_component_rank and not args.online_scorer:
         parser.error("--full-scorer-component-rank requires --online-scorer")
     if min(args.scene_quotas) < 0 or sum(args.scene_quotas) == 0:
@@ -580,7 +594,7 @@ def extend_unsafe_goals(args, scorer, old, scene, ego, goals, slots, terminal, s
 
 
 @torch.no_grad()
-def collect(args, agent, old, scorer, index, shard, round_id, device, *, replay_batches=None, active_tokens=None, online_scorer=None):
+def collect(args, agent, old, scorer, index, shard, round_id, device, *, replay_batches=None, active_tokens=None, online_scorer=None, goal_supervision=None):
     stats = {g: Counter() for g in GROUPS}
     caps = dict(zip(GROUPS, args.goal_caps))
     active_rows = []
@@ -594,10 +608,14 @@ def collect(args, agent, old, scorer, index, shard, round_id, device, *, replay_
             scene = agent._drivor_model.encode_visual_scene(features)
             history = features["ego_status"]
             ego = history[:, -1]
-        goals = get_native_goals(old, scene, ego)
+        # Snapshot the live goal decoder once per round/batch. Both old and current
+        # denoisers consume these identical detached raw goals on rollout and NFT.
+        source = agent._drivor_model.fm_generator if goal_supervision is not None else old
+        goals = get_native_goals(source, scene, ego)
+        if goal_supervision is not None:
+            goal_supervision.accumulate(tokens, scene, ego)
         if online_scorer is not None:
-            # Stage-1 goals are frozen and identical in current and old. The scorer uses the
-            # current DiT before this round's update, including every goal before NFT filtering.
+            # The scorer sees every current native goal and its pre-update DiT sample.
             online_scorer.accumulate(batch, scene, history, goals, scorer, args.seed, round_id)
         goals_cpu = goals.cpu()
         if replay_batches is not None:
@@ -1039,15 +1057,24 @@ def train(args, cleanup):
         if len(set(hashes)) != 1:
             raise ValueError("Ranks loaded different frozen training pools")
     metadata = {k: str(v.resolve()) if isinstance(v, Path) else v for k, v in vars(args).items()}
+    source_hash = os.environ.get("E10_SUPERVISED_BASE_SHA256")
+    if source_hash:
+        metadata["supervised_base_sha256"] = source_hash
     adapt_scorer = getattr(args, "online_scorer", False)
-    full_scorer = getattr(args, "full_scorer_component_rank", False)
-    if full_scorer:
+    ranked_scorer = getattr(args, "full_scorer_component_rank", False)
+    absolute_full = getattr(args, "full_scorer_absolute", False)
+    if not absolute_full:
+        metadata.pop("full_scorer_absolute", None)
+    if ranked_scorer:
         metadata.update(scorer_trainable="pos_embed,scorer_attention,scorer.pred_score.active_heads",
                         scorer_component_rank_weight=online_scoring.COMPONENT_RANK_WEIGHT,
                         scorer_ep_min_gap=online_scoring.EP_MIN_GAP,
                         scorer_rank_components=list(online_scoring.RANK_COMPONENTS))
     else:
         metadata.pop("full_scorer_component_rank", None)
+    if absolute_full:
+        metadata.update(scorer_trainable="pos_embed,scorer_attention,scorer.pred_score.active_heads",
+                        scorer_component_rank_weight=0., scorer_rank_components=[])
     if adapt_scorer:
         metadata.update(scorer_lr=online_scoring.SCORER_LR, scorer_ema_decay=online_scoring.EMA_DECAY,
                         scorer_candidates=64, scorer_pair_weight=0., scorer_bank_source="current_pre_update",
@@ -1101,6 +1128,19 @@ def train(args, cleanup):
     if args.rescue_strategy == "independent":
         metadata.pop("rescue_strategy")
         metadata.pop("rescue_fork_step")
+    goal_bank = None
+    if getattr(args, "offline_goal_library", None):
+        goal_bank = multilabel.OfflineGoalBank(args.offline_goal_library, set().union(*pools.values()))
+        metadata.update(training_scheme="e10-multigoal-v1", trainable="fm_generator.dit + goal_queries/goal_decoder/goal_head",
+                        goal_library_index_sha256=goal_bank.index_hash, goal_library_signature=goal_bank.signature,
+                        goal_rotation_anchors="qualified_expert_then_best_separated_ep", goal_matching="hungarian_native_xy_unit_heading",
+                        goal_normalization="mean_targets_then_mean_valid_scenes", goal_target_min_spacing_m=multilabel.MIN_SPACING_M,
+                        goal_diversity_start_mps=multilabel.DIVERSITY_START_MPS,
+                        goal_diversity_full_mps=multilabel.DIVERSITY_FULL_MPS,
+                        goal_diversity_margin_m=multilabel.DIVERSITY_MARGIN_M)
+    else:
+        for key in ("offline_goal_library", "goal_targets", "goal_lr", "goal_diversity_weight"):
+            metadata.pop(key, None)
     output = args.output_dir.resolve()
     resume = args.resume_from.resolve() if args.resume_from else None
     if resume and resume.parent != output:
@@ -1115,7 +1155,10 @@ def train(args, cleanup):
     native_source = resume or args.base_checkpoint
     agent = load_agent(args.agent_config, native_source, device)
     current, old = prepare_goal_generators(agent, sampling_steps=metadata["sampling_steps"])
-    online_scorer = online_scoring.OnlineScorer(agent, full=full_scorer) if adapt_scorer else None
+    online_scorer = (online_scoring.OnlineScorer(agent, full=absolute_full or ranked_scorer,
+                                                 component_rank=ranked_scorer) if adapt_scorer else None)
+    goal_supervision = (multilabel.GoalSupervision(current, goal_bank, args.goal_targets, args.seed,
+                                                  args.goal_lr, args.goal_diversity_weight) if goal_bank else None)
     optimizer = torch.optim.AdamW(current.dit.parameters(), lr=args.lr, weight_decay=0.)
     scorer = TrainingFMGoalNFTScorer(args.metric_cache, args.reward_workers)
     if args.rescue_strategy == "adaptive":
@@ -1128,6 +1171,8 @@ def train(args, cleanup):
         restore_training_checkpoint(checkpoint, current, old, optimizer, device, rank)
         if online_scorer is not None:
             online_scorer.restore(checkpoint["online_scorer_state"], completed)
+        if goal_supervision is not None:
+            goal_supervision.restore(checkpoint["goal_training_state"], completed * sum(args.scene_quotas))
         del checkpoint
     with rank_zero_io(rank, world) as writer:
         if writer:
@@ -1147,8 +1192,11 @@ def train(args, cleanup):
         active_tokens = [] if shuffled_cycles else None
         if online_scorer is not None:
             online_scorer.start_round(GROUPS, len(selected))
+        if goal_supervision is not None:
+            goal_supervision.start_round(selected)
         rows, local = collect(args, agent, old, scorer, index, selected[rank::world], round_id, device,
-                              replay_batches=replay_batches, active_tokens=active_tokens, online_scorer=online_scorer)
+                              replay_batches=replay_batches, active_tokens=active_tokens, online_scorer=online_scorer,
+                              goal_supervision=goal_supervision)
         groups, total = merge_stats(local, world)
         if shuffled_cycles:
             rank_active = [active_tokens]
@@ -1175,6 +1223,8 @@ def train(args, cleanup):
                            diagnose_gradients=(round_id==1 or save))
         if online_scorer is not None:
             metrics["online_scorer"] = online_scorer.finish_round(world, device, sum_gradients, merge_stats)
+        if goal_supervision is not None:
+            metrics["goal_supervision"] = goal_supervision.finish_round(world, device, sum_gradients, args.max_grad_norm)
         rng_states = gather_rng_states(device) if save else None
         with rank_zero_io(rank, world) as writer:
             if writer:
@@ -1194,6 +1244,8 @@ def train(args, cleanup):
                     epoch = (round_id - 1) // nominal_rounds_per_epoch
                     payload = make_checkpoint(native_source, current, round_id, epoch, metadata)
                     payload["nft_training_state"] = training_state(old, optimizer, rng_states)
+                    if goal_supervision is not None:
+                        payload["goal_training_state"] = goal_supervision.checkpoint()
                     if online_scorer is not None:
                         state = online_scorer.checkpoint(round_id)
                         payload["online_scorer_state"] = state

@@ -62,9 +62,12 @@ def deployment_noise(tokens, goals, seed, round_id):
 
 
 class OnlineScorer:
-    def __init__(self, agent, *, full=False):
+    def __init__(self, agent, *, full=False, component_rank=None):
         self.model = agent._drivor_model
         self.full = full
+        self.component_rank = full if component_rank is None else component_rank
+        if self.component_rank and not full:
+            raise ValueError("Component ranking requires the full score path")
         # The existing NFT optimizer must retain exclusive ownership of the DiT.
         self.params = scorer_parameters(self.model, full)
         if self.model.training or not self.params:
@@ -102,7 +105,7 @@ class OnlineScorer:
             bces = component_losses(result["pred_logit"], labels, (len(tokens), 64))
             losses = torch.stack(list(bces.values())).mean(0)
             rank_records = {}
-            if self.full:
+            if self.component_rank:
                 ranks, counts = component_ranks(result["pred_logit"], labels)
                 losses = losses + COMPONENT_RANK_WEIGHT * torch.stack(list(ranks.values())).mean(0)
                 for label in RANK_COMPONENTS:
@@ -149,7 +152,7 @@ class OnlineScorer:
         n = stats["scenes"]
         counts = ("scenes", "candidates", "safe_candidates", "all_safe_scenes", "all_unsafe_scenes", "selected_safe")
         means = ("objective", "selected_pdm", "selected_ep", *(name + "_bce" for name in HEADS.values()))
-        if self.full:
+        if self.component_rank:
             counts += tuple(k + suffix for k in RANK_COMPONENTS for suffix in ("_rank_pairs", "_rank_scenes"))
             means += tuple(k + "_rank_loss" for k in RANK_COMPONENTS)
         return {**{k: int(stats[k]) for k in counts},
@@ -160,8 +163,11 @@ class OnlineScorer:
                   "scorer_lr": SCORER_LR, "pair_weight": 0., "bank_source": "current_pre_update",
                   "heads": list(HEADS)}
         if self.full:
-            values.update(component_rank_weight=COMPONENT_RANK_WEIGHT, ep_min_gap=EP_MIN_GAP,
-                          rank_components=list(RANK_COMPONENTS), scope="full_score_path")
+            values.update(component_rank_weight=COMPONENT_RANK_WEIGHT if self.component_rank else 0.,
+                          rank_components=list(RANK_COMPONENTS) if self.component_rank else [],
+                          scope="full_score_path")
+            if self.component_rank:
+                values["ep_min_gap"] = EP_MIN_GAP
         return values
 
     def checkpoint(self, round_id):
