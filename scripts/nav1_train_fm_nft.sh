@@ -8,7 +8,6 @@ export NAVSIM_EXP_ROOT="${NAVSIM_EXP_ROOT:-$repo_root/exp}"
 export OPENSCENE_DATA_ROOT="${DATA_ROOT:-/mnt/workspace/hru4sgh/NAVSIM/dataset}"
 export NUPLAN_MAP_VERSION="${NUPLAN_MAP_VERSION:-nuplan-maps-v1.0}"
 export NUPLAN_MAPS_ROOT="${NUPLAN_MAPS_ROOT:-$OPENSCENE_DATA_ROOT/maps}"
-export PYTHONPATH="$repo_root:${PYTHONPATH:-}"
 export CUDA_VISIBLE_DEVICES="${GPU_IDS:-0,1,2,3}"
 export OMP_NUM_THREADS="${OMP_NUM_THREADS:-1}"
 export MKL_NUM_THREADS="${MKL_NUM_THREADS:-1}"
@@ -16,9 +15,22 @@ export OPENBLAS_NUM_THREADS="${OPENBLAS_NUM_THREADS:-1}"
 export HF_HUB_OFFLINE="${HF_HUB_OFFLINE:-1}"
 export PYTHONFAULTHANDLER="${PYTHONFAULTHANDLER:-1}"
 
+# E10 uses the E5 generator objective and adapts the native scorer on deployment draws.
+preset=e10
+case "${1:-}" in
+  e10|goal_a|fm1) preset="$1"; shift ;;
+esac
+if [[ "$preset" == e10 ]]; then
+  export PYTHONPATH="$repo_root/nuplan-devkit${PYTHONPATH:+:$PYTHONPATH}"
+  export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
+  export OUTPUT_DIR="${OUTPUT_DIR:-$NAVSIM_EXP_ROOT/ke/fm_goal_nft_e5_online_scorer_ema095_round100_$(date +%Y%m%d_%H%M%S)_$$}"
+  set -- --winner-replay-weight 0.10 --rescue-draws 12 --rescue-strategy random \
+    --rescue-fork-step 7 --online-scorer "$@"
+fi
+export PYTHONPATH="$repo_root:${PYTHONPATH:-}"
+
 IFS=',' read -r -a devices <<< "$CUDA_VISIBLE_DEVICES"
-if [[ ${1:-} == goal_a ]]; then
-  shift
+if [[ "$preset" != fm1 ]]; then
   source_run="${FM_GOAL_SOURCE_RUN:-$NAVSIM_EXP_ROOT/ke/training_drivoR_FM_Goal_Nav1_25epochs/11.23_13.45}"
   checkpoint="${BASE_CHECKPOINT:-$source_run/lightning_logs/version_0/checkpoints/last.ckpt}"
   config="${AGENT_CONFIG:-$source_run/code/hydra/config.yaml}"
@@ -30,7 +42,7 @@ if [[ ${1:-} == goal_a ]]; then
   common=(--agent-config "$config" --base-checkpoint "$checkpoint"
           --data-root "$OPENSCENE_DATA_ROOT" --metric-cache "$metric_cache")
   prep=navsim.planning.script.prepare_drivor_goal_nft_pools
-  printf 'Goal NFT A source: %s\nNavtrain pools: %s\nNFT output: %s\nGPU IDs: %s\n' \
+  printf 'Goal NFT source: %s\nNavtrain pools: %s\nNFT output: %s\nGPU IDs: %s\n' \
     "$checkpoint" "$pool_dir" "$output" "$CUDA_VISIBLE_DEVICES"
   mkdir -p "$pool_dir"
   (

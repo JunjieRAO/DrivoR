@@ -27,9 +27,7 @@ printf '%s  %s\n' \
 test -s "$e5/navtest_v1_paired/summary.json"
 mkdir -p "$(dirname "$OUTPUT_DIR")"
 printf '%s stage=train output=%s\n' "$(date -Is)" "$OUTPUT_DIR"
-bash scripts/nav1_train_fm_nft.sh goal_a --rounds 100 --save-rounds 25 50 100 \
-    --winner-replay-weight 0.10 --rescue-draws 12 --rescue-strategy random --rescue-fork-step 7 \
-    --online-scorer
+bash scripts/nav1_train_fm_nft.sh e10 --rounds 100 --save-rounds 25 50 100
 git rev-parse HEAD > "$OUTPUT_DIR/code_at_evaluation.txt"
 for r in 025 050 100; do test -s "$OUTPUT_DIR/scorer_round_$r.pt"; done
 printf '%s stage=generator_replay_audit\n' "$(date -Is)"
