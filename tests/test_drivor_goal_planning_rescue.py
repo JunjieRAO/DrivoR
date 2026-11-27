@@ -45,10 +45,11 @@ def sample(case, **kwargs):
     return rescue.sample_with_fork(case.gen, case.scene, case.ego, case.raw, case.noise, **kwargs)
 
 
-@pytest.mark.parametrize("fork_step", [4, 7])
+@pytest.mark.parametrize(("steps", "fork_step"), [(8, 4), (8, 7), (4, 3)])
 @torch.no_grad()
-def test_fork_and_zero_offset_suffix_match_native_frozen_goal_sampler(case, fork_step):
+def test_fork_and_zero_offset_suffix_match_native_frozen_goal_sampler(case, steps, fork_step):
     c = case
+    c.gen.inference_steps = steps
     recorded = []
     original = c.gen.predict_data
 
@@ -58,14 +59,14 @@ def test_fork_and_zero_offset_suffix_match_native_frozen_goal_sampler(case, fork
 
     with patch.object(c.gen, "predict_data", side_effect=capture):
         native = c.gen.sample_encoded(c.scene, c.ego, c.noise, source_goals=c.raw)
-    assert len(recorded) == 8
+    assert len(recorded) == steps
     terminal, poses, fork = sample(c, fork_step=fork_step)
     torch.testing.assert_close(fork, recorded[fork_step])
     torch.testing.assert_close(terminal, native)
     torch.testing.assert_close(poses, c.gen.decode_candidates(native, c.ego))
     with patch.object(c.gen, "predict_data", wraps=original) as predict:
         suffix = rescue.advance_suffix(c.gen, c.scene, c.ego, c.raw, fork, fork_step=fork_step)
-    assert predict.call_count == 8 - fork_step
+    assert predict.call_count == steps - fork_step
     torch.testing.assert_close(suffix, native)
 
 
@@ -125,10 +126,11 @@ def run_branches(c, forks, ends, poses, **kwargs):
                                     995, 11, "scene-a", **kwargs)
 
 
-@pytest.mark.parametrize("fork_step", [4, 7])
+@pytest.mark.parametrize(("steps", "fork_step"), [(8, 4), (8, 7), (4, 3)])
 @torch.no_grad()
-def test_branches_use_equal_opposite_offsets_at_shared_native_states(case, fork_step):
+def test_branches_use_equal_opposite_offsets_at_shared_native_states(case, steps, fork_step):
     c = case
+    c.gen.inference_steps = steps
     ends, poses, forks = sample(c, fork_step=fork_step)
     reference_parents, reference_events, vectors = directions(
         c, c.slots, poses.reshape(3, 4, 8, 3).cpu().numpy(), c.fails)
@@ -137,7 +139,7 @@ def test_branches_use_equal_opposite_offsets_at_shared_native_states(case, fork_
     with patch.object(c.gen, "predict_data", wraps=c.gen.predict_data) as predict:
         terminals, decoded, meta = run_branches(c, forks, ends, poses, fork_step=fork_step)
     # 36 extra branches fit in one batch. Count the real DiT calls inside the production branch path.
-    assert predict.call_count == 8 - fork_step
+    assert predict.call_count == steps - fork_step
     assert torch.equal(torch.get_rng_state(), state)
     for name in ("parents", "event", "zero", "duplicate_of"):
         assert np.asarray(meta[name]).shape == (3, 12)
@@ -147,7 +149,7 @@ def test_branches_use_equal_opposite_offsets_at_shared_native_states(case, fork_
     # Use the actual scheduler sigma at injection; retaining a fixed step-4 scale would fail for step 7.
     from diffusers import FlowMatchEulerDiscreteScheduler
     scheduler = FlowMatchEulerDiscreteScheduler(num_train_timesteps=c.gen.train_timesteps)
-    scheduler.set_timesteps(8)
+    scheduler.set_timesteps(steps)
     d = torch.from_numpy(vectors).to(source) * (1. - scheduler.sigmas[fork_step])
     starts = torch.stack([source + d, source - d], dim=2).reshape(1, 36, 8, 4)
     expected = rescue.advance_suffix(c.gen, c.scene, c.ego, expanded_slots, starts, fork_step=fork_step)

@@ -8,7 +8,7 @@ if (( $# < 2 )) && [[ "$mode" == road_round_event_all_fast ]]; then
 fi
 
 usage() {
-  printf 'Usage: bash %s [e10|goal_a|goal_a_replay|goal_b_independent|goal_b_planning|goal_b_planning_fork7|goal_b_random_fork7|goal_b_random_fork7_shuffled|goal_b_endpoint|goal_b_endpoint_winner_distance|road_round_event_all_fast|road_round_event_fast|road_round_event|road_round|road_repair|scheme_b|expert_safety25|expert_rare16|expert_rare4|expert_rare|expert|control] [round100|round250|round400|round665|epoch1] [resume_checkpoint]\n' "${BASH_SOURCE[0]}" >&2
+  printf 'Usage: bash %s [e10|e10_fm4_rank|goal_a|goal_a_replay|goal_b_independent|goal_b_planning|goal_b_planning_fork7|goal_b_random_fork7|goal_b_random_fork7_shuffled|goal_b_endpoint|goal_b_endpoint_winner_distance|road_round_event_all_fast|road_round_event_fast|road_round_event|road_round|road_repair|scheme_b|expert_safety25|expert_rare16|expert_rare4|expert_rare|expert|control] [round100|round250|round400|round665|epoch1] [resume_checkpoint]\n' "${BASH_SOURCE[0]}" >&2
 }
 if (( $# > 3 )); then usage; exit 2; fi
 
@@ -24,7 +24,7 @@ cd "$(dirname "$launcher")/.."
 
 entry_args=(fm1)
 case "$mode" in
-  e10|goal_a|goal_a_replay|goal_b_independent|goal_b_planning|goal_b_planning_fork7|goal_b_random_fork7|goal_b_random_fork7_shuffled|goal_b_endpoint|goal_b_endpoint_winner_distance) goal_training=1 ;;
+  e10|e10_fm4_rank|goal_a|goal_a_replay|goal_b_independent|goal_b_planning|goal_b_planning_fork7|goal_b_random_fork7|goal_b_random_fork7_shuffled|goal_b_endpoint|goal_b_endpoint_winner_distance) goal_training=1 ;;
   *) goal_training=0 ;;
 esac
 if (( goal_training )); then
@@ -32,7 +32,10 @@ if (( goal_training )); then
   experiment=fm_goal_nft_A_short050_navveto
   entry_args=(goal_a)
   objective=()
-  if [[ "$mode" == e10 ]]; then
+  if [[ "$mode" == e10_fm4_rank ]]; then
+    experiment=fm_goal_nft_fm4_fork3_full_scorer_component_rank
+    entry_args=(e10_fm4_rank)
+  elif [[ "$mode" == e10 ]]; then
     experiment=fm_goal_nft_e5_online_scorer_ema095
     entry_args=(e10)
   elif [[ "$mode" != goal_a ]]; then

@@ -6,12 +6,15 @@ import torch
 from navsim.agents.drivoR.fm_nft_loss import nft_loss
 
 
-def prepare_goal_generators(agent):
+def prepare_goal_generators(agent, *, sampling_steps=8):
     """Keep rollout and training deterministic apart from sampled FM time and noise."""
     agent.requires_grad_(False).eval()
     current = agent._drivor_model.fm_generator
     if current.num_candidates != 64 or current.inference_steps != 8 or current.num_poses != 8:
         raise ValueError("Experiment A expects the native 64-goal, eight-step, eight-pose generator")
+    if sampling_steps not in (4, 8):
+        raise ValueError("Goal NFT rollout supports 4 or 8 denoising steps")
+    current.inference_steps = sampling_steps
     old = copy.deepcopy(current)
     current.dit.requires_grad_(True)
     return current, old

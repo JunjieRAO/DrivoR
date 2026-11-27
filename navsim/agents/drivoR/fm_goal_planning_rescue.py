@@ -9,7 +9,7 @@ from navsim.agents.drivoR.fm_goal_nft_model import sample_fixed_goals
 
 
 FORK_STEP = 4
-FORK_STEPS = (4, 7)
+FORK_STEPS = (3, 4, 7)
 STEPS = 8
 LATERAL_M = (.30, .70)
 LAG_S = (.25, .50)
@@ -17,13 +17,17 @@ EVENTS = ("NC", "DAC", "TTC")
 POSES = 8
 
 
+def valid_fork(steps, fork_step):
+    return (steps == 4 and fork_step == 3) or (steps == 8 and fork_step in (4, 7))
+
+
 @torch.no_grad()
 def sample_with_fork(gen, scene, ego, raw_goals, noise, *, fork_step=FORK_STEP):
     """Capture the next DiT input after the requested number of native Euler updates."""
-    if gen.training or gen.dit.training or gen.inference_steps != STEPS or len(scene) != 1:
-        raise ValueError("Expected one scene in eval mode and the native eight-step rollout")
-    if fork_step not in FORK_STEPS:
-        raise ValueError(f"Supported planning fork steps are {FORK_STEPS}")
+    if gen.training or gen.dit.training or len(scene) != 1:
+        raise ValueError("Expected one scene in eval mode")
+    if not valid_fork(gen.inference_steps, fork_step):
+        raise ValueError(f"Invalid fork {fork_step} for {gen.inference_steps} denoising steps")
     calls, captured = 0, []
     def capture(_module, inputs):
         nonlocal calls
@@ -35,16 +39,16 @@ def sample_with_fork(gen, scene, ego, raw_goals, noise, *, fork_step=FORK_STEP):
         terminal, poses = sample_fixed_goals(gen, scene, ego, raw_goals, noise)
     finally:
         handle.remove()
-    if calls != STEPS or len(captured) != 1:
+    if calls != gen.inference_steps or len(captured) != 1:
         raise RuntimeError(f"Unexpected number of native DiT calls: {calls}")
     return terminal, poses, captured[0]
 
 
 def _scheduler(gen, device, fork_step=FORK_STEP):
-    if fork_step not in FORK_STEPS:
-        raise ValueError(f"Supported planning fork steps are {FORK_STEPS}")
+    if not valid_fork(gen.inference_steps, fork_step):
+        raise ValueError(f"Invalid fork {fork_step} for {gen.inference_steps} denoising steps")
     scheduler = FlowMatchEulerDiscreteScheduler(num_train_timesteps=gen.train_timesteps)
-    scheduler.set_timesteps(STEPS, device=device)
+    scheduler.set_timesteps(gen.inference_steps, device=device)
     scheduler.set_begin_index(fork_step)
     return scheduler
 
@@ -59,7 +63,7 @@ def advance_suffix(gen, scene, ego, raw_goals, mid, *, fork_step=FORK_STEP):
         condition, ego_cond, origin = gen.denoising_conditions(scene, status)
         scheduler = _scheduler(gen, device, fork_step)
         x = mid.float()
-        for i in range(fork_step, STEPS):
+        for i in range(fork_step, gen.inference_steps):
             sigma = scheduler.sigmas[i].to(device)
             pred = gen.predict_data(x, sigma.expand(len(scene)), condition, ego_cond, raw_goals, origin)
             x = scheduler.step((x-pred.float())/sigma, scheduler.timesteps[i], x).prev_sample

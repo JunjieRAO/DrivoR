@@ -18,14 +18,20 @@ export PYTHONFAULTHANDLER="${PYTHONFAULTHANDLER:-1}"
 # E10 uses the E5 generator objective and adapts the native scorer on deployment draws.
 preset=e10
 case "${1:-}" in
-  e10|goal_a|fm1) preset="$1"; shift ;;
+  e10|e10_fm4_rank|goal_a|fm1) preset="$1"; shift ;;
 esac
-if [[ "$preset" == e10 ]]; then
+if [[ "$preset" == e10 || "$preset" == e10_fm4_rank ]]; then
   export PYTHONPATH="$repo_root/nuplan-devkit${PYTHONPATH:+:$PYTHONPATH}"
   export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
-  export OUTPUT_DIR="${OUTPUT_DIR:-$NAVSIM_EXP_ROOT/ke/fm_goal_nft_e5_online_scorer_ema095_round100_$(date +%Y%m%d_%H%M%S)_$$}"
+  run_name=fm_goal_nft_e5_online_scorer_ema095
+  sampling=(--rescue-fork-step 7)
+  if [[ "$preset" == e10_fm4_rank ]]; then
+    run_name=fm_goal_nft_fm4_fork3_full_scorer_component_rank
+    sampling=(--sampling-steps 4 --rescue-fork-step 3 --full-scorer-component-rank)
+  fi
+  export OUTPUT_DIR="${OUTPUT_DIR:-$NAVSIM_EXP_ROOT/ke/${run_name}_round100_$(date +%Y%m%d_%H%M%S)_$$}"
   set -- --winner-replay-weight 0.10 --rescue-draws 12 --rescue-strategy random \
-    --rescue-fork-step 7 --online-scorer "$@"
+    "${sampling[@]}" --online-scorer "$@"
 fi
 export PYTHONPATH="$repo_root:${PYTHONPATH:-}"
 

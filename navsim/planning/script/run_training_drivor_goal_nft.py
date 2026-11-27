@@ -65,6 +65,8 @@ def arguments():
     parser.add_argument("--scene-quotas", type=int, nargs=4, default=[8, 24, 32, 64], metavar=("H0", "H1", "H2", "CONTROL"))
     parser.add_argument("--online-scorer", action="store_true",
                         help="Separately adapt the five scorer heads on one native draw per goal")
+    parser.add_argument("--full-scorer-component-rank", action="store_true",
+                        help="Train the whole score path and add within-scene NC/DAC/TTC/EP ranking")
     parser.add_argument("--scene-sampling", choices=("independent", "shuffled_cycles"), default="independent",
                         help="Shuffle each bucket without replacement until it is exhausted")
     parser.add_argument("--goal-caps", type=int, nargs=4, default=[64, 32, 32, 16])
@@ -78,6 +80,8 @@ def arguments():
     parser.add_argument("--rescue-draws", type=int, choices=(0, RESCUE_DRAWS, ADAPTIVE_DRAWS), default=0,
                         help="Extra candidate budget per triggered goal in the first three difficulty groups")
     parser.add_argument("--rescue-strategy", choices=("independent", "planning", "random", "adaptive"), default="independent")
+    parser.add_argument("--sampling-steps", type=int, choices=(4, 8), default=8,
+                        help="Euler updates for each FM rollout and scorer candidate; each trajectory has eight poses")
     parser.add_argument("--rescue-fork-step", type=int, choices=planning.FORK_STEPS, default=planning.FORK_STEP,
                         help="Native Euler updates completed before the planning intervention (default 4)")
     parser.add_argument("--rounds", type=int, default=100)
@@ -92,6 +96,8 @@ def arguments():
     parser.add_argument("--max-grad-norm", type=float, default=1.)
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cuda")
     args = parser.parse_args()
+    if args.full_scorer_component_rank and not args.online_scorer:
+        parser.error("--full-scorer-component-rank requires --online-scorer")
     if min(args.scene_quotas) < 0 or sum(args.scene_quotas) == 0:
         parser.error("Scene quotas must be nonnegative and request at least one scene")
     if min(args.goal_caps) < 1 or max(args.goal_caps) > 64:
@@ -112,6 +118,9 @@ def arguments():
         parser.error("--rescue-draws 20 requires --rescue-strategy adaptive")
     if args.rescue_strategy in ("planning", "random") and not args.rescue_draws:
         parser.error("A paired branch strategy requires --rescue-draws 12")
+    if args.rescue_strategy in ("planning", "random", "adaptive") and not planning.valid_fork(
+            args.sampling_steps, args.rescue_fork_step):
+        parser.error("Paired branching supports 4 steps/fork 3 or 8 steps/fork 4 or 7")
     if args.rescue_strategy == "independent" and args.rescue_fork_step != planning.FORK_STEP:
         parser.error("--rescue-fork-step requires a paired branch strategy")
     if not all(math.isfinite(x) and x > 0 for x in (args.lr, args.beta, args.max_grad_norm)):
@@ -1031,6 +1040,14 @@ def train(args, cleanup):
             raise ValueError("Ranks loaded different frozen training pools")
     metadata = {k: str(v.resolve()) if isinstance(v, Path) else v for k, v in vars(args).items()}
     adapt_scorer = getattr(args, "online_scorer", False)
+    full_scorer = getattr(args, "full_scorer_component_rank", False)
+    if full_scorer:
+        metadata.update(scorer_trainable="pos_embed,scorer_attention,scorer.pred_score.active_heads",
+                        scorer_component_rank_weight=online_scoring.COMPONENT_RANK_WEIGHT,
+                        scorer_ep_min_gap=online_scoring.EP_MIN_GAP,
+                        scorer_rank_components=list(online_scoring.RANK_COMPONENTS))
+    else:
+        metadata.pop("full_scorer_component_rank", None)
     if adapt_scorer:
         metadata.update(scorer_lr=online_scoring.SCORER_LR, scorer_ema_decay=online_scoring.EMA_DECAY,
                         scorer_candidates=64, scorer_pair_weight=0., scorer_bank_source="current_pre_update",
@@ -1047,7 +1064,7 @@ def train(args, cleanup):
     # Native checkpoints need a nominal epoch index; each bucket has its own sampling schedule.
     nominal_rounds_per_epoch = math.ceil(sum(len(p) for p in pools.values()) / sum(args.scene_quotas))
     metadata.update(training_scheme="goal-nft-experiment-a-v1", rounds_per_epoch=nominal_rounds_per_epoch,
-                    world_size=world, draws_per_goal=DRAWS, sampling_steps=8, pool_sha256=pool_hash,
+                    world_size=world, draws_per_goal=DRAWS, sampling_steps=getattr(args, "sampling_steps", 8), pool_sha256=pool_hash,
                     pool_scenes={k: len(v) for k, v in pools.items()}, trainable="fm_generator.dit",
                     negative_window_seconds=list(NEGATIVE_EVENT_WINDOW_SECONDS), short_goal_error_m=.50,
                     short_goal_progress_m=2., long_goal_progress_rule="monitor_only",
@@ -1097,8 +1114,8 @@ def train(args, cleanup):
         raise ValueError("Requested stopping round precedes the resume checkpoint")
     native_source = resume or args.base_checkpoint
     agent = load_agent(args.agent_config, native_source, device)
-    current, old = prepare_goal_generators(agent)
-    online_scorer = online_scoring.OnlineScorer(agent) if adapt_scorer else None
+    current, old = prepare_goal_generators(agent, sampling_steps=metadata["sampling_steps"])
+    online_scorer = online_scoring.OnlineScorer(agent, full=full_scorer) if adapt_scorer else None
     optimizer = torch.optim.AdamW(current.dit.parameters(), lr=args.lr, weight_decay=0.)
     scorer = TrainingFMGoalNFTScorer(args.metric_cache, args.reward_workers)
     if args.rescue_strategy == "adaptive":

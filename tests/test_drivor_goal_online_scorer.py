@@ -76,6 +76,48 @@ def sample(generator, _scene, _history, goals, noise):
 
 
 class OnlineScorerTests(unittest.TestCase):
+    def test_component_pairs_use_own_pass_labels_and_safe_ep(self):
+        labels = {"nc": torch.tensor([[1., 1., .5, 1.]]),
+                  "dac": torch.tensor([[1., 1., 1., 0.]]),
+                  "ttc": torch.ones(1, 4),
+                  "ep": torch.tensor([[.2, .8, .95, 1.]])}
+        labels["safe"] = (labels["nc"] == 1) & (labels["dac"] == 1) & (labels["ttc"] == 1)
+        logits = {head: torch.zeros(1, 4, requires_grad=True) for head in online.HEADS}
+        losses, counts = online.component_ranks(logits, labels)
+        assert {k: v.item() for k, v in counts.items()} == dict(nc=3, dac=3, ttc=0, ep=1)
+        sum(losses.values()).backward()
+        torch.testing.assert_close(logits["ego_progress"].grad, torch.tensor([[.5, -.5, 0., 0.]]))
+        assert torch.count_nonzero(logits["time_to_collision_within_bound"].grad) == 0
+        assert logits["comfort"].grad is None
+        labels["ep"][0, 1] = .22
+        assert online.component_ranks(logits, labels)[1]["ep"].item() == 0
+
+    @patch.object(online, "sample_fixed_goals", sample)
+    def test_full_score_path_updates_transactionally_and_restores(self):
+        agent = TinyAgent()
+        model = agent._drivor_model
+        model.pos_embed = nn.Linear(3, 3)
+        model.scorer_attention = nn.Linear(3, 3)
+        original = model.score_proposals
+        model.score_proposals = lambda poses, ego, scene: original(
+            model.scorer_attention(model.pos_embed(poses)), ego, scene)
+        before = {k: p.detach().clone() for k, p in agent.named_parameters()}
+        adapt = online.OnlineScorer(agent, full=True)
+        info = run_round(agent, adapt, Simulator(), 1)
+        for module in ("pos_embed", "scorer_attention", "scorer.pred_score"):
+            assert info[module + "_grad_norm"] > 0
+        for key, param in agent.named_parameters():
+            if "agent." + key not in adapt.params:
+                torch.testing.assert_close(param, before[key], rtol=0, atol=0)
+        state = copy.deepcopy(adapt.checkpoint(1))
+        assert state["version"] == 2 and state["pair_weight"] == 0
+        with self.assertRaises(ValueError):
+            online.OnlineScorer(agent).restore(state, 1)
+        resumed = online.OnlineScorer(agent, full=True)
+        resumed.restore(state, 1)
+        for key in adapt.params:
+            torch.testing.assert_close(resumed.ema[key], state["ema"][key], rtol=0, atol=0)
+
     @patch.object(online, "sample_fixed_goals", sample)
     def test_native_bank_scope_update_and_ema(self):
         a = TinyAgent()
