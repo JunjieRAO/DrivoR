@@ -105,7 +105,15 @@ def test_training_scorer_preserves_score_order_and_releases_all_worker_scenes_on
     monkeypatch.setattr(original.FM1PDMReward, "__init__", fake_native_init)
     monkeypatch.setattr(original, "instantiate", instantiate)
     monkeypatch.setattr(original, "_score", real_score)
-    assert TrainingFMGoalNFTScorer._run is original.FMGoalNFTScorer._run
+    base_run = original.FMGoalNFTScorer._run
+    delegated_tokens = []
+
+    def observe_native_run(self, data):
+        with lock:
+            delegated_tokens.append((data[0], data[1]))
+        return base_run(self, data)
+
+    monkeypatch.setattr(original.FMGoalNFTScorer, "_run", observe_native_run)
     assert TrainingFMGoalNFTScorer.score is original.FMGoalNFTScorer.score
     assert TrainingFMGoalNFTScorer.screen is original.FMGoalNFTScorer.screen
     scorer = TrainingFMGoalNFTScorer("fake-index", num_workers=workers)
@@ -120,6 +128,7 @@ def test_training_scorer_preserves_score_order_and_releases_all_worker_scenes_on
         assert [r["n"] for r in rows] == [128, 4, 16]
         assert [r["goal_sum"] for r in rows] == [256, 256, 512]
         assert all(r["safety_only"] for r in rows)
+        assert sorted(delegated_tokens) == [("safety", "other"), ("safety", "repeat"), ("safety", "repeat")]
         if workers == 2:
             assert rows[0]["identity"] != rows[1]["identity"] and rows[0]["owner"] != rows[1]["owner"]
             assert done_order.index(1) < done_order.index(0)
