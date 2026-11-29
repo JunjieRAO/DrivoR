@@ -19,11 +19,19 @@ from navsim.common.dataclasses import SceneFilter
 from navsim.common.dataloader import SceneLoader
 from navsim.planning.training.dataset import CacheOnlyDataset, Dataset
 from navsim.planning.training.agent_lightning_module import AgentLightningModule
+from navsim.planning.training.p2_goal_dataset import P2GoalDataset
 
 logger = logging.getLogger(__name__)
 
 CONFIG_PATH = "config/training"
 CONFIG_NAME = "default_training"
+
+
+class P2LightningModule(AgentLightningModule):
+    def configure_optimizers(self):
+        steps = int(self.trainer.estimated_stepping_batches)
+        logger.info("P2 optimizer schedule: %d updates including warm-up", steps)
+        return self.agent.get_optimizers(total_optimizer_steps=steps)
 
 def dist_ready():
     return dist.is_available() and dist.is_initialized()
@@ -106,9 +114,10 @@ def main(cfg: DictConfig) -> None:
     agent: AbstractAgent = instantiate(cfg.agent)
 
     logger.info("Building Lightning Module")
-    lightning_module = AgentLightningModule(
-        agent=agent,
-    )
+    p2_index = cfg.get("p2_goal_index")
+    if bool(p2_index) != bool(cfg.agent.config.get("fm", {}).get("p2_multigoal", False)):
+        raise ValueError("P2 requires both p2_goal_index and agent.config.fm.p2_multigoal")
+    lightning_module = P2LightningModule(agent) if p2_index else AgentLightningModule(agent)
 
     if cfg.use_cache_without_dataset:
         logger.info("Using cached data without building SceneLoader")
@@ -122,7 +131,7 @@ def main(cfg: DictConfig) -> None:
             cache_path=cfg.cache_path,
             feature_builders=agent.get_feature_builders(),
             target_builders=agent.get_target_builders(),
-            log_names=cfg.train_logs,
+            log_names=list(dict.fromkeys([*cfg.train_logs, *cfg.val_logs])) if p2_index else cfg.train_logs,
         )
         val_data = CacheOnlyDataset(
             cache_path=cfg.cache_path,
@@ -134,6 +143,13 @@ def main(cfg: DictConfig) -> None:
         logger.info("Building SceneLoader")
         train_data, val_data = build_datasets(cfg, agent)
 
+    if p2_index:
+        train_data = P2GoalDataset(train_data, p2_index)
+        val_data = P2GoalDataset(val_data, p2_index)
+        if len(train_data) != cfg.agent.scheduler_args.dataset_size or len(set(train_data.tokens)) != len(train_data):
+            raise ValueError("P2 training data must contain the configured number of distinct scenes")
+        logger.info("P2 verified %d unique scenes. The %d validation scenes overlap training.",
+                    len(train_data), len(val_data))
     logger.info("Building Datasets")
     train_dataloader = DataLoader(train_data, **cfg.dataloader.params, shuffle=True,drop_last=True)
     logger.info("Num training samples: %d", len(train_data))
@@ -155,7 +171,7 @@ def main(cfg: DictConfig) -> None:
         return latest_file
 
 
-    if cfg.train_ckpt_path is None:
+    if cfg.train_ckpt_path is None and not p2_index:
         # Pattern to match all .ckpt files in the base_path recursively
         search_pattern = "/".join(str(cfg.output_dir).split("/")[:-1]) + "/*/lightning_logs/version_*/checkpoints/" + '*.ckpt'
         print("/".join(str(cfg.output_dir).split("/")[:-1]))

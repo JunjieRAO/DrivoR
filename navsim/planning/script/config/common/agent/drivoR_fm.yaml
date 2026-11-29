@@ -27,6 +27,7 @@ config:
     dropout: 0.1
     train_timesteps: 2000
     inference_steps: 8
+    p2_multigoal: false
     candidate_chunk_size: 0
     # Per 0.5 s displacement in meters, pooled across all eight navtrain poses.
     delta_mean: [2.1488245, 0.1119863]

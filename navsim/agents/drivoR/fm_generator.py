@@ -284,27 +284,61 @@ class FlowMatchingGenerator(nn.Module):
         noisy_data = (1.0 - scale) * clean_data + scale * noise
         return noisy_data, sigma
 
-    def compute_losses(self, scene_features, ego_status, trajectory, *, return_per_scene=False):
+    def compute_losses(self, scene_features, ego_status, trajectory, *, return_per_scene=False, p2_targets=None):
         condition, ego_cond, pred_goals, initial_state = self.conditioning_inputs(scene_features, ego_status)
-        gt_goal_pose = trajectory[:, -1].float()
-        winner, goal_loss = self._select_winner_and_goal_loss(pred_goals, initial_state, gt_goal_pose)
+        if p2_targets is None:
+            winner, goal_loss = self._select_winner_and_goal_loss(pred_goals, initial_state, trajectory[:, -1].float())
+        else:
+            from navsim.agents.drivoR.fm_goal_multilabel import match_pretraining_goals
+
+            goal_valid = p2_targets["p2_goal_valid"]
+            trajectory_valid = p2_targets["p2_fm_valid"]
+            if trajectory_valid.dtype != torch.bool or trajectory_valid.shape != trajectory.shape[:1]:
+                raise ValueError("P2 expects one boolean p2_fm_valid per scene")
+            slots, goal_per_scene = match_pretraining_goals(
+                pred_goals, p2_targets["p2_goal_poses"], goal_valid, initial_state[:, 2:]
+            )
+            expert_valid = goal_valid[:, 0] & trajectory_valid
+            # DDP averages gradients across ranks; normalize each objective by its own global sample count.
+            counts = torch.stack((goal_valid.any(1).sum(), expert_valid.sum())).float()
+            world_size = 1
+            if self.training and torch.distributed.is_initialized():
+                torch.distributed.all_reduce(counts)
+                world_size = torch.distributed.get_world_size()
+            mean_scale = world_size / counts.clamp_min(1)
+            goal_loss = goal_per_scene.sum() * mean_scale[0]
+            # Invalid rows keep the same forward graph with zero gradient, including on an all-empty rank.
+            winner = slots[:, 0].clamp_min(0)
+            trajectory = torch.where(expert_valid[:, None, None], trajectory, 0.0)
 
         clean_data = self.encode_trajectory(trajectory, initial_state)
         noisy_data, sigma = self.training_input(clean_data)
         batch_indices = torch.arange(clean_data.shape[0], device=clean_data.device)
-        # Detach predicted winner goal into Stage 2 so FM optimizes the conditional flow cleanly,
-        # while Stage 1 is supervised directly by the noise-free 4s endpoint WTA objective.
+        # Stage 2 learns human motion under the predicted goal assigned to the human endpoint.
         winner_goal = pred_goals[batch_indices, winner].detach()
         prediction = self.predict_data(noisy_data, sigma, condition, ego_cond, winner_goal, initial_state)
 
-        fm_loss = F.mse_loss(prediction.float(), clean_data)
         positions = self.integrate_positions(prediction, initial_state)
-        trajectory_loss = F.l1_loss(positions, trajectory[..., :2].float())
+        if p2_targets is not None or return_per_scene:
+            fm_per_scene = (prediction.float() - clean_data).square().mean(dim=(1, 2))
+            traj_per_scene = (positions - trajectory[..., :2].float()).abs().mean(dim=(1, 2))
+        if p2_targets is None:
+            fm_loss = F.mse_loss(prediction.float(), clean_data)
+            trajectory_loss = F.l1_loss(positions, trajectory[..., :2].float())
+        else:
+            fm_per_scene = fm_per_scene * expert_valid
+            traj_per_scene = traj_per_scene * expert_valid
+            fm_loss = fm_per_scene.sum() * mean_scale[1]
+            trajectory_loss = traj_per_scene.sum() * mean_scale[1]
         losses = {"fm_loss": fm_loss, "trajectory_loss": trajectory_loss, "goal_loss": goal_loss}
         if return_per_scene:
-            losses["fm_loss_per_scene"] = (prediction.float() - clean_data).square().mean(dim=(1, 2))
-            losses["trajectory_loss_per_scene"] = (positions - trajectory[..., :2].float()).abs().mean(dim=(1, 2))
+            losses["fm_loss_per_scene"] = fm_per_scene
+            losses["trajectory_loss_per_scene"] = traj_per_scene
+            if p2_targets is not None:
+                losses["p2_source_slots"] = slots
+                losses["p2_expert_trajectory_valid"] = expert_valid
             with torch.no_grad():
+                gt_goal_pose = trajectory[:, -1].float()
                 losses["winner_distance_m"] = (winner_goal[:, :2].float() - gt_goal_pose[:, :2]).norm(dim=-1)
                 heading = winner_goal[:, 2:].float()
                 heading = torch.where(heading.norm(dim=-1, keepdim=True) > 1e-6, heading, initial_state[:, 2:])

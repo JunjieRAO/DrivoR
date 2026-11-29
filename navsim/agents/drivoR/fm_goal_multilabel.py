@@ -103,20 +103,49 @@ class OfflineGoalBank:
         return target, chosen, set(chosen) != set(static[static >= 0].tolist())
 
 
+@torch.no_grad()
+def _goal_assignment_cost(pred, target, initial_heading):
+    raw_headings = pred[..., 2:]
+    length = raw_headings.norm(dim=-1, keepdim=True)
+    unit = torch.where(length > 1e-6, raw_headings / length.clamp_min(1e-6), initial_heading)
+    return torch.cdist(pred[..., :2], target[..., :2], p=1) + torch.cdist(unit, target[..., 2:])
+
+
 def match_goals(pred, target, initial_heading):
     """Use the native winner cost and native XY-L1 plus heading-MSE on unique matches."""
     pred = pred.float()
-    raw_headings = pred[:, 2:]
-    length = raw_headings.norm(dim=-1, keepdim=True)
-    unit = torch.where(length > 1e-6, raw_headings / length.clamp_min(1e-6), initial_heading)
-    with torch.no_grad():
-        cost = torch.cdist(pred[:, :2], target[:, :2], p=1) + torch.cdist(unit, target[:, 2:])
-        slot, label = linear_sum_assignment(cost.cpu().numpy())
+    cost = _goal_assignment_cost(pred, target, initial_heading)
+    slot, label = linear_sum_assignment(cost.cpu().numpy())
     aligned_pred = pred[slot.tolist()]
     aligned_target = target[label.tolist()]
     xy = F.l1_loss(aligned_pred[:, :2], aligned_target[:, :2])
     orientation = F.mse_loss(aligned_pred[:, 2:], aligned_target[:, 2:])
     return aligned_pred, xy, orientation
+
+
+def match_pretraining_goals(pred, target, valid, initial_heading):
+    """Match [expert, slow, fast] jointly; return a slot per source (-1 if absent) and loss per scene."""
+    batch, num_queries = pred.shape[:2]
+    if target.shape != (batch, 3, 4) or valid.shape != (batch, 3) or valid.dtype != torch.bool:
+        raise ValueError("P2 expects goal poses [B,3,4] and bool validity [B,3] in expert/slow/fast order")
+    pred = pred.float()
+    target = torch.where(valid[..., None], target.float(), 0.0)
+    costs = _goal_assignment_cost(pred, target, initial_heading[:, None]).cpu().numpy()
+    all_sources = valid.detach().cpu().numpy()
+    slots = np.full((batch, 3), -1, dtype=np.int64)
+    for b, mask in enumerate(all_sources):
+        sources = np.flatnonzero(mask)
+        if len(sources) > num_queries:
+            raise ValueError("Fewer queries than available P2 targets")
+        if len(sources):
+            query, label = linear_sum_assignment(costs[b][:, sources])
+            slots[b, sources[label]] = query
+    slots = torch.from_numpy(slots).to(pred.device)
+    aligned = pred[torch.arange(batch, device=pred.device)[:, None], slots.clamp_min(0)]
+    xy = (aligned[..., :2] - target[..., :2]).abs().mean(-1)
+    heading = (aligned[..., 2:] - target[..., 2:]).square().mean(-1)
+    scene_loss = ((xy + heading) * valid).sum(1) / valid.sum(1).clamp_min(1)
+    return slots, scene_loss
 
 
 def speed_diversity(matched, speed):

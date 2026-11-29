@@ -69,7 +69,8 @@ class DrivoRFMAgent(DrivoRAgent):
 
     def compute_loss(self, features, targets, pred):
         losses = self._drivor_model.fm_generator.compute_losses(
-            pred["fm_scene_features"], features["ego_status"][:, -1], targets["trajectory"]
+            pred["fm_scene_features"], features["ego_status"][:, -1], targets["trajectory"],
+            p2_targets=targets if getattr(self._config.fm, "p2_multigoal", False) else None,
         )
         pred = dict(
             pred,

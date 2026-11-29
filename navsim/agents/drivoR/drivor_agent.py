@@ -239,7 +239,7 @@ class DrivoRAgent(AbstractAgent):
     ) -> Dict:
         return self.loss(targets, pred, self._config, self.compute_score)
 
-    def get_optimizers(self):
+    def get_optimizers(self, *, total_optimizer_steps=None):
 
         global_batchsize = self.batch_size * self.num_gpus
         if self._lr_args["name"] == "Adam":
@@ -253,7 +253,11 @@ class DrivoRAgent(AbstractAgent):
 
         if self.scheduler_args is not None:
 
-            T_max = int(math.ceil(self.scheduler_args.dataset_size / global_batchsize) *  self.scheduler_args.num_epochs)
+            T_max = (int(total_optimizer_steps) if total_optimizer_steps is not None else
+                     math.ceil(self.scheduler_args.dataset_size / global_batchsize) * self.scheduler_args.num_epochs)
+            if T_max == 1:
+                # A single-batch smoke run has no warm-up or decay phase.
+                return [optimizer]
 
             # classic cosine
             # scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
@@ -263,7 +267,7 @@ class DrivoRAgent(AbstractAgent):
             # )
 
             # Ramp + cosine
-            T_max_ramp = int(T_max * 0.1)
+            T_max_ramp = max(1, int(T_max * 0.1))
             scheduler_ramp = torch.optim.lr_scheduler.LinearLR(optimizer, start_factor=1e-6, total_iters=T_max_ramp)
             T_max_cosine = T_max - T_max_ramp
             scheduler_cosine = torch.optim.lr_scheduler.CosineAnnealingLR(

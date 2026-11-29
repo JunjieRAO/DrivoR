@@ -21,6 +21,7 @@ force_cache_computation: false
 experiment_name: drivoR
 seed: 0 
 validation_run: false
+p2_goal_index: null
 
 dataloader:
   params:
