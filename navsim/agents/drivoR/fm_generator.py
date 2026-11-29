@@ -338,12 +338,18 @@ class FlowMatchingGenerator(nn.Module):
                 losses["p2_source_slots"] = slots
                 losses["p2_expert_trajectory_valid"] = expert_valid
             with torch.no_grad():
-                gt_goal_pose = trajectory[:, -1].float()
-                losses["winner_distance_m"] = (winner_goal[:, :2].float() - gt_goal_pose[:, :2]).norm(dim=-1)
+                target_xy, target_yaw = trajectory[:, -1, :2].float(), trajectory[:, -1, 2].float()
+                if p2_targets is not None:
+                    expert_pose = p2_targets["p2_goal_poses"][:, 0].float()
+                    target_xy, target_yaw = expert_pose[:, :2], torch.atan2(expert_pose[:, 3], expert_pose[:, 2])
+                losses["winner_distance_m"] = (winner_goal[:, :2].float() - target_xy).norm(dim=-1)
                 heading = winner_goal[:, 2:].float()
                 heading = torch.where(heading.norm(dim=-1, keepdim=True) > 1e-6, heading, initial_state[:, 2:])
-                error = torch.atan2(heading[:, 1], heading[:, 0]) - gt_goal_pose[:, 2]
+                error = torch.atan2(heading[:, 1], heading[:, 0]) - target_yaw
                 losses["winner_heading_error_deg"] = torch.rad2deg(torch.atan2(error.sin(), error.cos()).abs())
+                if p2_targets is not None:
+                    for key in ("winner_distance_m", "winner_heading_error_deg"):
+                        losses[key] = losses[key].masked_fill(~goal_valid[:, 0], float("nan"))
         return losses
 
     @torch.no_grad()

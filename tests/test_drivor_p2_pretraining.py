@@ -51,6 +51,8 @@ def test_only_complete_expert_trajectory_uses_its_detached_predicted_slot():
     assert not goal_cond.requires_grad
     torch.testing.assert_close(goal_cond[0], pred[0, 1])
     assert result["p2_expert_trajectory_valid"].tolist() == [True, False, False]
+    assert result["winner_distance_m"][:2].tolist() == pytest.approx([2.6, 1.])
+    assert torch.isnan(result["winner_distance_m"][2])
     assert result["goal_loss"].item() == pytest.approx((2.6 / 6 + .5 + 1.) / 3)
     for name in ("fm_loss", "trajectory_loss"):
         torch.testing.assert_close(result[name], result[name + "_per_scene"][0])
